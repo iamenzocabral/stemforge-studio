@@ -51,13 +51,17 @@ class ProjectRepository:
         return self.projects_dir / project_id
 
     def ensure_project_dirs(self, project_id: str) -> dict[str, Path]:
-        """Create deterministic directory tree: source/, master/, stems/, peaks/."""
+        """Create deterministic directory tree: source/, master/, stems/stage{1,2,3}, backups/, peaks/."""
         root = self.project_root(project_id)
         dirs = {
             "root": root,
             "source": root / "source",
             "master": root / "master",
             "stems": root / "stems",
+            "stems_stage1": root / "stems" / "stage1",
+            "stems_stage2": root / "stems" / "stage2",
+            "stems_stage3": root / "stems" / "stage3",
+            "backups": root / "backups",
             "peaks": root / "peaks",
         }
         for directory in dirs.values():

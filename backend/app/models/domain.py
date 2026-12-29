@@ -1,4 +1,4 @@
-"""Domain models covering projects, tracks, sub-tracks, clips, beat grid, BPM, key, and mixer state."""
+"""Domain models covering projects, tracks, sub-tracks, 3-stage separation, extraction undo, clips, beat grid, and mixer."""
 
 from __future__ import annotations
 
@@ -22,11 +22,21 @@ class ProjectStatus(str, Enum):
     ERROR = "error"
 
 
+class SeparationProfile(str, Enum):
+    FAST = "fast"
+    BALANCED = "balanced"
+    MAXIMUM = "maximum"
+
+
 class JobStage(str, Enum):
     QUEUED = "queued"
     VALIDATING = "validating"
     STANDARDIZING = "standardizing"
     ANALYZING = "analyzing"
+    STAGE1_MACRO = "stage1_macro"
+    STAGE2_SUB = "stage2_sub"
+    STAGE3_TEXT = "stage3_text"
+    EXTRACTING = "extracting"
     SEPARATING = "separating"
     FINALIZING = "finalizing"
     COMPLETED = "completed"
@@ -35,19 +45,34 @@ class JobStage(str, Enum):
 
 class TrackRole(str, Enum):
     MASTER = "master"
+    # Stage 1 — Macro Stems (6)
     VOCALS = "vocals"
+    DRUMS = "drums"
+    BASS = "bass"
+    GUITAR = "guitar"
+    PIANO = "piano"
+    OTHER = "other"
+    # Stage 2 — Specialized Sub-Stems
     LEAD_VOCALS = "lead_vocals"
     BACKING_VOCALS = "backing_vocals"
-    DRUMS = "drums"
     KICK = "kick"
     SNARE = "snare"
     HIHAT = "hihat"
-    PERCUSSION = "percussion"
-    BASS = "bass"
-    OTHER = "other"
-    GUITAR = "guitar"
-    PIANO = "piano"
+    TOMS = "toms"
+    CYMBALS_PERCUSSION = "cymbals_percussion"
+    DRUMS_RESIDUAL = "drums_residual"
+    SUB_BASS = "sub_bass"
+    MID_BASS = "mid_bass"
+    # Stage 3 — Text-Guided Extracted Layers & Residuals
     SYNTH = "synth"
+    LEAD_SYNTH = "lead_synth"
+    PAD = "pad"
+    ARPEGGIO = "arpeggio"
+    STRINGS = "strings"
+    BRASS = "brass"
+    FX = "fx"
+    PERCUSSION = "percussion"
+    RESIDUAL = "residual"
     CUSTOM = "custom"
 
 
@@ -126,22 +151,79 @@ class TimelineClip(BaseModel):
     color: str = "#e59a3c"
 
 
+class ExtractionRegion(BaseModel):
+    """Optional sample-accurate region for localized text-guided extraction."""
+
+    start_sample: int = Field(ge=0)
+    end_sample: int = Field(gt=0)
+    start_seconds: float = Field(ge=0.0)
+    end_seconds: float = Field(gt=0.0)
+
+
+class ExtractionBackupRecord(BaseModel):
+    """Atomic undo record storing pre-extraction backup of the source/residual track."""
+
+    extraction_id: str
+    project_id: str
+    source_track_id: str
+    extracted_track_id: str
+    prompt: str
+    backup_audio_path: str
+    source_previous_rms_dbfs: float = -120.0
+    source_previous_peak_dbfs: float = -120.0
+    source_previous_peaks: list[float] = Field(default_factory=list)
+    region: Optional[ExtractionRegion] = None
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class DiscardedLayerRecord(BaseModel):
+    """Metadata for a candidate Stage 3 layer discarded due to low energy (< -48 dBFS)."""
+
+    prompt: str
+    label: str
+    rms_dbfs: float
+    threshold_dbfs: float = -48.0
+    reason: str
+
+
+class SeparationOptions(BaseModel):
+    """Configuration options controlling the 3-stage separation pipeline."""
+
+    auto_separate: bool = True
+    profile: SeparationProfile = SeparationProfile.BALANCED
+    dereverb_vocals: bool = False
+    deep_synth_decomposition: bool = False
+    silence_threshold_dbfs: float = Field(default=-48.0, le=0.0, ge=-120.0)
+
+
 class Track(BaseModel):
-    """Track or hierarchical sub-track (parent_track_id != None)."""
+    """Track or hierarchical sub-track (parent_track_id != None) with full technical metadata."""
 
     id: str
     project_id: str
     parent_track_id: Optional[str] = None
     name: str
     role: TrackRole = TrackRole.MASTER
+    stage: int = Field(default=0, ge=0, le=3)
     color: str = "#e59a3c"
     order_index: int = 0
     is_subtrack: bool = False
+    is_residual: bool = False
+    is_leaf: bool = True
     audio_path: Optional[str] = None
     sample_rate: int = TARGET_SAMPLE_RATE
     bit_depth: int = TARGET_BIT_DEPTH
     channels: int = TARGET_CHANNELS
     num_samples: int = 0
+    rms_dbfs: float = -120.0
+    peak_dbfs: float = -120.0
+    model_used: Optional[str] = None
+    separation_profile: Optional[SeparationProfile] = None
+    dereverb_applied: bool = False
+    crossover_hz: Optional[float] = None
+    source_prompt: Optional[str] = None
+    extraction_id: Optional[str] = None
+    extraction_region: Optional[ExtractionRegion] = None
     waveform_peaks: list[float] = Field(default_factory=list)
     mixer: MixerChannelState = Field(default_factory=MixerChannelState)
     clips: list[TimelineClip] = Field(default_factory=list)
@@ -167,7 +249,10 @@ class Project(BaseModel):
     file_size_bytes: int = 0
     waveform_peaks: list[float] = Field(default_factory=list)
     beat_grid: BeatGrid = Field(default_factory=BeatGrid)
+    separation_options: SeparationOptions = Field(default_factory=SeparationOptions)
     tracks: list[Track] = Field(default_factory=list)
+    extraction_history: list[ExtractionBackupRecord] = Field(default_factory=list)
+    discarded_layers: list[DiscardedLayerRecord] = Field(default_factory=list)
     master_mixer: MixerChannelState = Field(default_factory=MixerChannelState)
     warnings: list[SystemWarning] = Field(default_factory=list)
     error_message: Optional[str] = None
@@ -193,12 +278,17 @@ class ProjectSummary(BaseModel):
     musical_key: str
     musical_scale: str
     track_count: int
+    leaf_track_count: int = 0
+    separation_profile: SeparationProfile = SeparationProfile.BALANCED
+    deep_synth_decomposition: bool = False
+    dereverb_vocals: bool = False
     waveform_peaks: list[float] = Field(default_factory=list)
     warnings: list[SystemWarning] = Field(default_factory=list)
     error_message: Optional[str] = None
 
     @classmethod
     def from_project(cls, project: Project) -> "ProjectSummary":
+        leaf_count = sum(1 for t in project.tracks if t.is_leaf and t.role != TrackRole.MASTER)
         return cls(
             id=project.id,
             name=project.name,
@@ -217,6 +307,10 @@ class ProjectSummary(BaseModel):
             musical_key=project.beat_grid.musical_key,
             musical_scale=project.beat_grid.musical_scale,
             track_count=len(project.tracks),
+            leaf_track_count=leaf_count,
+            separation_profile=project.separation_options.profile,
+            deep_synth_decomposition=project.separation_options.deep_synth_decomposition,
+            dereverb_vocals=project.separation_options.dereverb_vocals,
             waveform_peaks=project.waveform_peaks,
             warnings=project.warnings,
             error_message=project.error_message,
@@ -242,6 +336,41 @@ class UploadResponse(BaseModel):
     project: Project
     job_id: str
     warnings: list[SystemWarning] = Field(default_factory=list)
+
+
+class SeparateRequest(BaseModel):
+    profile: SeparationProfile = SeparationProfile.BALANCED
+    dereverb_vocals: bool = False
+    deep_synth_decomposition: bool = False
+    silence_threshold_dbfs: float = Field(default=-48.0, le=0.0, ge=-120.0)
+
+
+class ExtractLayerRequest(BaseModel):
+    prompt: str = Field(min_length=1, max_length=200)
+    label: Optional[str] = Field(default=None, max_length=80)
+    source_track_id: Optional[str] = None
+    start_sample: Optional[int] = Field(default=None, ge=0)
+    end_sample: Optional[int] = Field(default=None, gt=0)
+    start_seconds: Optional[float] = Field(default=None, ge=0.0)
+    end_seconds: Optional[float] = Field(default=None, gt=0.0)
+    discard_if_silent: bool = True
+    silence_threshold_dbfs: float = Field(default=-48.0, le=0.0, ge=-120.0)
+
+
+class AsyncJobResponse(BaseModel):
+    job_id: str
+    project_id: str
+    status: str
+    message: str
+    extraction_id: Optional[str] = None
+
+
+class UndoExtractionResponse(BaseModel):
+    project: Project
+    undone_extraction_id: str
+    restored_track_id: str
+    removed_track_id: str
+    message: str
 
 
 class JobProgressEvent(BaseModel):

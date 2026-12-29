@@ -2,11 +2,17 @@
 
 export type ProjectStatus = 'queued' | 'processing' | 'ready' | 'error';
 
+export type SeparationProfile = 'fast' | 'balanced' | 'maximum';
+
 export type JobStage =
   | 'queued'
   | 'validating'
   | 'standardizing'
   | 'analyzing'
+  | 'stage1_macro'
+  | 'stage2_sub'
+  | 'stage3_text'
+  | 'extracting'
   | 'separating'
   | 'finalizing'
   | 'completed'
@@ -15,18 +21,30 @@ export type JobStage =
 export type TrackRole =
   | 'master'
   | 'vocals'
+  | 'drums'
+  | 'bass'
+  | 'guitar'
+  | 'piano'
+  | 'other'
   | 'lead_vocals'
   | 'backing_vocals'
-  | 'drums'
   | 'kick'
   | 'snare'
   | 'hihat'
-  | 'percussion'
-  | 'bass'
-  | 'other'
-  | 'guitar'
-  | 'piano'
+  | 'toms'
+  | 'cymbals_percussion'
+  | 'drums_residual'
+  | 'sub_bass'
+  | 'mid_bass'
   | 'synth'
+  | 'lead_synth'
+  | 'pad'
+  | 'arpeggio'
+  | 'strings'
+  | 'brass'
+  | 'fx'
+  | 'percussion'
+  | 'residual'
   | 'custom';
 
 export type WarningSeverity = 'info' | 'warning' | 'error';
@@ -92,20 +110,69 @@ export interface TimelineClip {
   color: string;
 }
 
+export interface ExtractionRegion {
+  start_sample: number;
+  end_sample: number;
+  start_seconds: number;
+  end_seconds: number;
+}
+
+export interface ExtractionBackupRecord {
+  extraction_id: string;
+  project_id: string;
+  source_track_id: string;
+  extracted_track_id: string;
+  prompt: string;
+  backup_audio_path: string;
+  source_previous_rms_dbfs: number;
+  source_previous_peak_dbfs: number;
+  source_previous_peaks: number[];
+  region?: ExtractionRegion | null;
+  created_at: string;
+}
+
+export interface DiscardedLayerRecord {
+  prompt: string;
+  label: string;
+  rms_dbfs: number;
+  threshold_dbfs: number;
+  reason: string;
+}
+
+export interface SeparationOptions {
+  auto_separate: boolean;
+  profile: SeparationProfile;
+  dereverb_vocals: boolean;
+  deep_synth_decomposition: boolean;
+  silence_threshold_dbfs: number;
+}
+
 export interface Track {
   id: string;
   project_id: string;
   parent_track_id?: string | null;
   name: string;
   role: TrackRole;
+  stage: number;
   color: string;
   order_index: number;
   is_subtrack: boolean;
+  is_residual: boolean;
+  is_leaf: boolean;
   audio_path?: string | null;
   sample_rate: number;
   bit_depth: number;
   channels: number;
   num_samples: number;
+  rms_dbfs: number;
+  peak_dbfs: number;
+  model_used?: string | null;
+  separation_profile?: SeparationProfile | null;
+  dereverb_applied: boolean;
+  crossover_hz?: number | null;
+  source_prompt?: string | null;
+  extraction_id?: string | null;
+  extraction_region?: ExtractionRegion | null;
   waveform_peaks: number[];
   mixer: MixerChannelState;
   clips: TimelineClip[];
@@ -129,16 +196,27 @@ export interface ProjectSummary {
   musical_key: string;
   musical_scale: string;
   track_count: number;
+  leaf_track_count: number;
+  separation_profile: SeparationProfile;
+  deep_synth_decomposition: boolean;
+  dereverb_vocals: boolean;
   waveform_peaks: number[];
   warnings: SystemWarning[];
   error_message?: string | null;
 }
 
-export interface Project extends Omit<ProjectSummary, 'bpm' | 'musical_key' | 'musical_scale' | 'track_count'> {
+export interface Project
+  extends Omit<
+    ProjectSummary,
+    'bpm' | 'musical_key' | 'musical_scale' | 'track_count' | 'leaf_track_count' | 'separation_profile' | 'deep_synth_decomposition' | 'dereverb_vocals'
+  > {
   source_audio_path: string;
   master_audio_path?: string | null;
   beat_grid: BeatGrid;
+  separation_options: SeparationOptions;
   tracks: Track[];
+  extraction_history: ExtractionBackupRecord[];
+  discarded_layers: DiscardedLayerRecord[];
   master_mixer: MixerChannelState;
 }
 
@@ -159,6 +237,32 @@ export interface UploadResponse {
   project: Project;
   job_id: string;
   warnings: SystemWarning[];
+}
+
+export interface ExtractLayerRequest {
+  prompt: string;
+  label?: string;
+  source_track_id?: string;
+  start_seconds?: number;
+  end_seconds?: number;
+  discard_if_silent?: boolean;
+  silence_threshold_dbfs?: number;
+}
+
+export interface AsyncJobResponse {
+  job_id: string;
+  project_id: string;
+  status: string;
+  message: string;
+  extraction_id?: string | null;
+}
+
+export interface UndoExtractionResponse {
+  project: Project;
+  undone_extraction_id: string;
+  restored_track_id: string;
+  removed_track_id: string;
+  message: string;
 }
 
 export interface JobProgressEvent {

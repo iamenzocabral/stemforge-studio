@@ -10,6 +10,7 @@ import {
   fetchRecentProjects,
   fetchSystemHealth,
   uploadAudioFile,
+  type UploadOptions,
 } from './services/api';
 import type {
   JobProgressEvent,
@@ -39,6 +40,7 @@ export function App() {
   const [isUploading, setIsUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [latestJobEvent, setLatestJobEvent] = useState<JobProgressEvent | null>(null);
+  const [refreshToken, setRefreshToken] = useState(0);
 
   const refreshProjects = useCallback(async () => {
     try {
@@ -75,8 +77,12 @@ export function App() {
               }
               return [incoming, ...prev];
             });
-          } else if (event.stage === 'completed' || event.stage === 'failed') {
-            void refreshProjects();
+          }
+          if (event.stage === 'completed' || event.stage === 'failed') {
+            setRefreshToken((n) => n + 1);
+            if (!event.project) {
+              void refreshProjects();
+            }
           }
         }
       },
@@ -85,11 +91,11 @@ export function App() {
     return disconnect;
   }, [refreshProjects]);
 
-  const handleFileSelected = async (file: File) => {
+  const handleFileSelected = async (file: File, options: UploadOptions) => {
     setUploadError(null);
     setIsUploading(true);
     try {
-      await uploadAudioFile(file);
+      await uploadAudioFile(file, options);
       await refreshProjects();
     } catch (err) {
       setUploadError(err instanceof Error ? err.message : 'Falha inesperada ao enviar o arquivo.');
@@ -124,7 +130,7 @@ export function App() {
             <UploadDropzone
               isUploading={isUploading}
               supportedFormats={health?.supported_formats ?? ['WAV', 'MP3', 'FLAC']}
-              onFileSelected={(file) => void handleFileSelected(file)}
+              onFileSelected={(file, opts) => void handleFileSelected(file, opts)}
               errorMessage={uploadError}
             />
             <JobProgressPanel event={latestJobEvent} />
@@ -134,14 +140,19 @@ export function App() {
             <RecentProjects
               projects={projects}
               loading={loadingProjects}
+              refreshToken={refreshToken}
               onDeleteProject={(id) => void handleDeleteProject(id)}
+              onProjectMutated={() => {
+                void refreshProjects();
+                setRefreshToken((n) => n + 1);
+              }}
             />
           </div>
         </div>
       </main>
 
       <footer className="studio-footer">
-        <span>StemForge Studio · Fase 1 (Ingestão, Padronização DSP e Streaming Parcial)</span>
+        <span>StemForge Studio · Pipeline 3 Estágios (12+ Camadas + Extração Sob Demanda)</span>
         <span>Invariante Ativo: 44100 Hz · 24-bit PCM · Stereo · Alinhamento Exato de Fase</span>
       </footer>
     </div>

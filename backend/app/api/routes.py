@@ -1,8 +1,9 @@
-"""REST, HTTP Range streaming, and real-time WebSocket endpoints for StemForge Studio."""
+"""REST, HTTP Range streaming, 3-stage separation, on-demand extraction/undo, and WebSocket endpoints."""
 
 from __future__ import annotations
 
 import re
+import shutil
 import uuid
 from pathlib import Path
 from typing import Optional
@@ -11,6 +12,7 @@ import aiofiles
 from fastapi import (
     APIRouter,
     File,
+    Form,
     Header,
     HTTPException,
     Query,
@@ -22,16 +24,29 @@ from fastapi import (
 )
 
 from app.audio.diagnostics import inspect_system_health
+from app.audio.processor import validate_audio_invariant
 from app.audio.streaming import build_audio_stream_response
-from app.config import ALLOWED_AUDIO_EXTENSIONS, MAX_UPLOAD_SIZE_BYTES, Settings
+from app.config import (
+    ALLOWED_AUDIO_EXTENSIONS,
+    MAX_UPLOAD_SIZE_BYTES,
+    Settings,
+    TARGET_SAMPLE_RATE,
+)
 from app.db.repository import ProjectRepository
 from app.jobs.queue import AudioJobQueue
 from app.jobs.ws_manager import WebSocketManager
 from app.models.domain import (
+    AsyncJobResponse,
+    ExtractLayerRequest,
     Project,
     ProjectStatus,
     ProjectSummary,
+    SeparateRequest,
+    SeparationOptions,
+    SeparationProfile,
     SystemHealth,
+    TrackRole,
+    UndoExtractionResponse,
     UploadResponse,
 )
 
@@ -46,9 +61,37 @@ def _sanitize_filename(filename: str) -> str:
     return cleaned or "audio_upload.wav"
 
 
-def _get_runtime(request_or_ws: Request | WebSocket) -> tuple[Settings, ProjectRepository, AudioJobQueue, WebSocketManager]:
+def _get_runtime(
+    request_or_ws: Request | WebSocket,
+) -> tuple[Settings, ProjectRepository, AudioJobQueue, WebSocketManager]:
     state = request_or_ws.app.state
     return state.settings, state.repository, state.job_queue, state.ws_manager
+
+
+def _resolve_extraction_bounds(
+    payload: ExtractLayerRequest,
+    total_samples: int,
+) -> tuple[Optional[int], Optional[int]]:
+    """Resolve optional sample or second bounds into validated [start_sample, end_sample)."""
+    start_s: Optional[int] = payload.start_sample
+    end_s: Optional[int] = payload.end_sample
+
+    if start_s is None and payload.start_seconds is not None:
+        start_s = int(round(payload.start_seconds * TARGET_SAMPLE_RATE))
+    if end_s is None and payload.end_seconds is not None:
+        end_s = int(round(payload.end_seconds * TARGET_SAMPLE_RATE))
+
+    if start_s is None and end_s is None:
+        return None, None
+
+    s0 = max(0, start_s if start_s is not None else 0)
+    s1 = min(total_samples, end_s if end_s is not None else total_samples)
+    if s0 >= s1 or s0 >= total_samples:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Trecho inválido para extração: o início deve ser menor que o fim e estar dentro da duração do áudio.",
+        )
+    return s0, s1
 
 
 @router.get("/system/health", response_model=SystemHealth)
@@ -97,6 +140,11 @@ async def delete_project(project_id: str, request: Request) -> None:
 async def upload_audio_project(
     request: Request,
     file: UploadFile = File(...),
+    auto_separate: bool = Form(default=True),
+    separation_profile: SeparationProfile = Form(default=SeparationProfile.BALANCED),
+    dereverb_vocals: bool = Form(default=False),
+    deep_synth_decomposition: bool = Form(default=False),
+    silence_threshold_dbfs: float = Form(default=-48.0),
 ) -> UploadResponse:
     settings, repository, job_queue, _ = _get_runtime(request)
 
@@ -149,6 +197,13 @@ async def upload_audio_project(
         )
 
     project_name = Path(safe_name).stem.replace("_", " ").strip() or "Projeto Sem Título"
+    sep_options = SeparationOptions(
+        auto_separate=auto_separate,
+        profile=separation_profile,
+        dereverb_vocals=dereverb_vocals,
+        deep_synth_decomposition=deep_synth_decomposition,
+        silence_threshold_dbfs=silence_threshold_dbfs,
+    )
     project = Project(
         id=project_id,
         name=project_name,
@@ -157,6 +212,7 @@ async def upload_audio_project(
         original_format=ext.lstrip(".").upper(),
         source_audio_path=str(source_path),
         file_size_bytes=total_written,
+        separation_options=sep_options,
         warnings=list(diagnostics.warnings),
     )
 
@@ -168,6 +224,205 @@ async def upload_audio_project(
         job_id=job_id,
         warnings=list(diagnostics.warnings),
     )
+
+
+@router.post(
+    "/projects/{project_id}/separate",
+    response_model=AsyncJobResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def trigger_three_stage_separation(
+    project_id: str,
+    payload: SeparateRequest,
+    request: Request,
+) -> AsyncJobResponse:
+    _, repository, job_queue, _ = _get_runtime(request)
+    project = await repository.get_project(project_id)
+    if project is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Projeto '{project_id}' não encontrado.")
+    if not project.master_audio_path or project.num_samples <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="O áudio master padronizado ainda não está pronto para separação.",
+        )
+
+    options = SeparationOptions(
+        auto_separate=True,
+        profile=payload.profile,
+        dereverb_vocals=payload.dereverb_vocals,
+        deep_synth_decomposition=payload.deep_synth_decomposition,
+        silence_threshold_dbfs=payload.silence_threshold_dbfs,
+    )
+    job_id = await job_queue.enqueue_separation(project, options)
+    return AsyncJobResponse(
+        job_id=job_id,
+        project_id=project.id,
+        status="queued",
+        message=f"Separação em 3 estágios enfileirada (perfil: {payload.profile.value}).",
+    )
+
+
+@router.post(
+    "/projects/{project_id}/extract",
+    response_model=AsyncJobResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def extract_layer_on_demand(
+    project_id: str,
+    payload: ExtractLayerRequest,
+    request: Request,
+) -> AsyncJobResponse:
+    _, repository, job_queue, _ = _get_runtime(request)
+    project = await repository.get_project(project_id)
+    if project is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Projeto '{project_id}' não encontrado.")
+    if project.num_samples <= 0 or not project.tracks:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="O projeto ainda não possui faixas prontas para extração.",
+        )
+
+    if payload.source_track_id:
+        source_track = next((t for t in project.tracks if t.id == payload.source_track_id), None)
+        if source_track is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Faixa de origem '{payload.source_track_id}' não encontrada.",
+            )
+    else:
+        source_track = next(
+            (t for t in project.tracks if t.role == TrackRole.OTHER),
+            next((t for t in project.tracks if t.is_residual), project.tracks[0]),
+        )
+
+    start_s, end_s = _resolve_extraction_bounds(payload, project.num_samples)
+
+    job_id, extraction_id = await job_queue.enqueue_extraction(
+        project=project,
+        source_track_id=source_track.id,
+        prompt=payload.prompt.strip(),
+        label=payload.label,
+        start_sample=start_s,
+        end_sample=end_s,
+        discard_if_silent=payload.discard_if_silent,
+        silence_threshold_dbfs=payload.silence_threshold_dbfs,
+    )
+    return AsyncJobResponse(
+        job_id=job_id,
+        project_id=project.id,
+        extraction_id=extraction_id,
+        status="queued",
+        message=f"Extração sob demanda de '{payload.prompt.strip()}' enfileirada a partir de '{source_track.name}'.",
+    )
+
+
+async def _undo_extraction_impl(
+    project_id: str,
+    extraction_id: Optional[str],
+    request: Request,
+) -> UndoExtractionResponse:
+    _, repository, job_queue, _ = _get_runtime(request)
+    project = await repository.get_project(project_id)
+    if project is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Projeto '{project_id}' não encontrado.")
+    if not project.extraction_history:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Não há extrações disponíveis para desfazer neste projeto.",
+        )
+
+    if extraction_id is None:
+        record_idx = len(project.extraction_history) - 1
+    else:
+        matches = [i for i, r in enumerate(project.extraction_history) if r.extraction_id == extraction_id]
+        if not matches:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Backup de extração '{extraction_id}' não encontrado.",
+            )
+        record_idx = matches[-1]
+
+    record = project.extraction_history[record_idx]
+
+    # Enforce LIFO order per source_track_id so residual subtraction history stays mathematically exact
+    newer_on_same_source = [
+        r
+        for r in project.extraction_history[record_idx + 1 :]
+        if r.source_track_id == record.source_track_id
+    ]
+    if newer_on_same_source:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Desfaça primeiro a extração mais recente ('{newer_on_same_source[-1].extraction_id}') "
+                f"realizada sobre a mesma faixa residual para manter a reconstrução exata."
+            ),
+        )
+
+    source_track = next((t for t in project.tracks if t.id == record.source_track_id), None)
+    if source_track is None or not source_track.audio_path:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="A faixa residual original não foi encontrada no projeto.",
+        )
+
+    backup_path = Path(record.backup_audio_path)
+    if not backup_path.exists():
+        raise HTTPException(
+            status_code=status.HTTP_410_GONE,
+            detail="Arquivo de backup para desfazer não foi encontrado em disco.",
+        )
+
+    # Restore exact pre-extraction audio and validate sample alignment invariant
+    source_path = Path(source_track.audio_path)
+    shutil.copy2(backup_path, source_path)
+    validate_audio_invariant(source_path, expected_num_samples=project.num_samples)
+
+    source_track.rms_dbfs = record.source_previous_rms_dbfs
+    source_track.peak_dbfs = record.source_previous_peak_dbfs
+    if record.source_previous_peaks:
+        source_track.waveform_peaks = list(record.source_previous_peaks)
+
+    # Remove extracted track and its WAV file
+    extracted_track = next((t for t in project.tracks if t.id == record.extracted_track_id), None)
+    if extracted_track is not None:
+        if extracted_track.audio_path:
+            Path(extracted_track.audio_path).unlink(missing_ok=True)
+        project.tracks = [t for t in project.tracks if t.id != record.extracted_track_id]
+
+    # Remove backup entry and directory
+    project.extraction_history.pop(record_idx)
+    if backup_path.parent.exists():
+        shutil.rmtree(backup_path.parent, ignore_errors=True)
+
+    await repository.save_project(project)
+    msg = f"Extração '{record.prompt}' desfeita e faixa '{source_track.name}' restaurada com sucesso."
+    await job_queue.emit_project_refresh(project, msg)
+
+    return UndoExtractionResponse(
+        project=project,
+        undone_extraction_id=record.extraction_id,
+        restored_track_id=source_track.id,
+        removed_track_id=record.extracted_track_id,
+        message=msg,
+    )
+
+
+@router.post("/projects/{project_id}/extractions/undo", response_model=UndoExtractionResponse)
+async def undo_latest_extraction(project_id: str, request: Request) -> UndoExtractionResponse:
+    return await _undo_extraction_impl(project_id, None, request)
+
+
+@router.post(
+    "/projects/{project_id}/extractions/{extraction_id}/undo",
+    response_model=UndoExtractionResponse,
+)
+async def undo_specific_extraction(
+    project_id: str,
+    extraction_id: str,
+    request: Request,
+) -> UndoExtractionResponse:
+    return await _undo_extraction_impl(project_id, extraction_id, request)
 
 
 @router.get("/projects/{project_id}/audio/stream")

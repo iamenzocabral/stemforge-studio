@@ -1,14 +1,37 @@
 /** REST & real-time WebSocket client for StemForge Studio Engine */
 
 import type {
+  AsyncJobResponse,
+  ExtractLayerRequest,
   Project,
   ProjectSummary,
+  SeparationProfile,
   StudioSocketEvent,
   SystemHealth,
+  UndoExtractionResponse,
   UploadResponse,
 } from '../types/studio';
 
 const API_BASE = '/api/v1';
+
+export interface UploadOptions {
+  autoSeparate?: boolean;
+  profile?: SeparationProfile;
+  dereverbVocals?: boolean;
+  deepSynthDecomposition?: boolean;
+}
+
+async function parseErrorDetail(res: Response, fallback: string): Promise<string> {
+  try {
+    const body = await res.json();
+    if (typeof body?.detail === 'string') {
+      return body.detail;
+    }
+  } catch {
+    // ignore parse failure
+  }
+  return fallback;
+}
 
 export async function fetchSystemHealth(): Promise<SystemHealth> {
   const res = await fetch(`${API_BASE}/system/health`);
@@ -34,9 +57,16 @@ export async function fetchProject(projectId: string): Promise<Project> {
   return res.json();
 }
 
-export async function uploadAudioFile(file: File): Promise<UploadResponse> {
+export async function uploadAudioFile(
+  file: File,
+  options: UploadOptions = {},
+): Promise<UploadResponse> {
   const formData = new FormData();
   formData.append('file', file);
+  formData.append('auto_separate', String(options.autoSeparate ?? true));
+  formData.append('separation_profile', options.profile ?? 'balanced');
+  formData.append('dereverb_vocals', String(options.dereverbVocals ?? false));
+  formData.append('deep_synth_decomposition', String(options.deepSynthDecomposition ?? false));
 
   const res = await fetch(`${API_BASE}/projects/upload`, {
     method: 'POST',
@@ -44,16 +74,37 @@ export async function uploadAudioFile(file: File): Promise<UploadResponse> {
   });
 
   if (!res.ok) {
-    let detail = `Erro ao enviar arquivo (${res.status}).`;
-    try {
-      const body = await res.json();
-      if (typeof body?.detail === 'string') {
-        detail = body.detail;
-      }
-    } catch {
-      // keep default detail
-    }
-    throw new Error(detail);
+    throw new Error(await parseErrorDetail(res, `Erro ao enviar arquivo (${res.status}).`));
+  }
+  return res.json();
+}
+
+export async function extractLayerOnDemand(
+  projectId: string,
+  payload: ExtractLayerRequest,
+): Promise<AsyncJobResponse> {
+  const res = await fetch(`${API_BASE}/projects/${encodeURIComponent(projectId)}/extract`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorDetail(res, `Falha ao extrair camada (${res.status}).`));
+  }
+  return res.json();
+}
+
+export async function undoExtraction(
+  projectId: string,
+  extractionId?: string,
+): Promise<UndoExtractionResponse> {
+  const url = extractionId
+    ? `${API_BASE}/projects/${encodeURIComponent(projectId)}/extractions/${encodeURIComponent(extractionId)}/undo`
+    : `${API_BASE}/projects/${encodeURIComponent(projectId)}/extractions/undo`;
+
+  const res = await fetch(url, { method: 'POST' });
+  if (!res.ok) {
+    throw new Error(await parseErrorDetail(res, `Não foi possível desfazer a extração (${res.status}).`));
   }
   return res.json();
 }

@@ -4,20 +4,24 @@ interface JobProgressPanelProps {
   event: JobProgressEvent | null;
 }
 
-const PIPELINE_STEPS: Array<{ key: JobStage; label: string }> = [
-  { key: 'queued', label: 'Fila' },
-  { key: 'validating', label: 'Validação' },
-  { key: 'standardizing', label: '44.1k / 24b' },
-  { key: 'analyzing', label: 'Análise' },
-  { key: 'completed', label: 'Pronto' },
+const PIPELINE_STEPS: Array<{ key: string; label: string }> = [
+  { key: 'standardize', label: '44.1k / 24b' },
+  { key: 'stage1', label: 'Estágio 1 (6x)' },
+  { key: 'stage2', label: 'Estágio 2 (Sub)' },
+  { key: 'stage3', label: 'Estágio 3 (IA)' },
+  { key: 'done', label: 'Pronto' },
 ];
 
 const STAGE_ORDER: Record<JobStage, number> = {
   queued: 0,
-  validating: 1,
-  standardizing: 2,
-  analyzing: 3,
-  separating: 3,
+  validating: 0,
+  standardizing: 0,
+  analyzing: 0,
+  stage1_macro: 1,
+  stage2_sub: 2,
+  stage3_text: 3,
+  extracting: 3,
+  separating: 2,
   finalizing: 4,
   completed: 5,
   failed: -1,
@@ -32,8 +36,8 @@ export function JobProgressPanel({ event }: JobProgressPanelProps) {
           <span className="mono-tag">AGUARDANDO ENTRADA</span>
         </div>
         <p className="progress-message">
-          Assim que um arquivo for enviado, este painel exibirá a etapa ativa da fila assíncrona, a
-          porcentagem de progresso e a validação de alinhamento de fase em tempo real via WebSocket.
+          Assim que um arquivo for enviado ou uma camada for extraída sob demanda, este painel
+          exibirá o estágio ativo do pipeline, porcentagem e validação de alinhamento de fase via WebSocket.
         </p>
       </section>
     );
@@ -79,7 +83,7 @@ export function JobProgressPanel({ event }: JobProgressPanelProps) {
         {event.message}
       </p>
 
-      <div className="stage-steps" aria-label="Etapas do pipeline de áudio">
+      <div className="stage-steps" aria-label="Etapas do pipeline em 3 estágios">
         {PIPELINE_STEPS.map((step, index) => {
           let cls = 'stage-step';
           if (isFailed) {

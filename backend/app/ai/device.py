@@ -1,7 +1,8 @@
-"""Automatic compute device detection (CUDA -> MPS -> CPU) and fast mock AI mode."""
+"""Automatic compute device detection (CUDA -> MPS -> CPU), VRAM/RAM cleanup, and fast mock AI mode."""
 
 from __future__ import annotations
 
+import gc
 import importlib.util
 from dataclasses import dataclass
 from typing import Optional
@@ -53,7 +54,6 @@ def detect_compute_device(settings: Optional[Settings] = None) -> ComputeDeviceI
                     vram_gb=None,
                 )
         except Exception:
-            # Fall back safely to CPU if GPU runtime initialization fails.
             pass
 
     return ComputeDeviceInfo(
@@ -62,3 +62,33 @@ def detect_compute_device(settings: Optional[Settings] = None) -> ComputeDeviceI
         mock_ai_mode=False,
         vram_gb=None,
     )
+
+
+def release_compute_memory() -> dict[str, bool]:
+    """Explicitly release RAM and GPU VRAM caches between heavy separation stages."""
+    gc.collect()
+    cuda_cleared = False
+    mps_cleared = False
+
+    if importlib.util.find_spec("torch") is not None:
+        try:
+            import torch  # type: ignore[import-not-found]
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+                if hasattr(torch.cuda, "ipc_collect"):
+                    torch.cuda.ipc_collect()
+                cuda_cleared = True
+
+            if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+                if hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+                    torch.mps.empty_cache()
+                    mps_cleared = True
+        except Exception:
+            pass
+
+    return {
+        "gc_collected": True,
+        "cuda_cleared": cuda_cleared,
+        "mps_cleared": mps_cleared,
+    }

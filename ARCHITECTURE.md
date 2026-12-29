@@ -95,14 +95,26 @@ Todo arquivo recebido (WAV, MP3 ou FLAC) passa pela etapa de padronização ante
     - `num_samples == master_num_samples`
   - Isso elimina deslocamento de janela STFT, drift de reamostragem e cancelamentos de fase ao somar ou alternar stems na timeline.
 
-### 3.2 Detecção Automática de Hardware e Modo Simulado (`STEMFORGE_MOCK_AI`)
+### 3.2 Detecção Automática de Hardware, Liberação de Memória e Modo Simulado (`STEMFORGE_MOCK_AI`)
 O módulo `backend/app/ai/device.py` resolve o dispositivo de execução dinamicamente:
-1. Se `STEMFORGE_MOCK_AI` estiver ativo (`1`/`true`/`yes`), seleciona o modo `mock` (execução rápida em memória/CPU sem download de modelos).
+1. Se `STEMFORGE_MOCK_AI` estiver ativo (`1`/`true`/`yes`), seleciona o modo simulado determinístico (execução rápida em memória/CPU sem download de modelos pesados).
 2. Caso contrário, tenta detectar PyTorch:
    - `cuda` (se `torch.cuda.is_available()`), reportando nome da GPU e VRAM.
    - `mps` (se `torch.backends.mps.is_available()`), para Apple Silicon.
    - `cpu` como fallback garantido.
-3. A abstração `BaseSeparator` define o contrato único para adaptadores reais futuros (HTDemucs, BS-RoFormer, Mel-Band RoFormer) e para o `MockSeparator` (que divide o sinal estéreo em camadas espectrais complementares mantendo exatamente `44100 Hz`, `24 bits`, `2 canais` e `master_num_samples` — inclusive com soma coerente em fase).
+3. Entre cada estágio do pipeline (`Estágio 1 → Estágio 2 → Estágio 3`), `release_compute_memory()` libera explicitamente tensores/modelos intermediários, executa `gc.collect()` e chama `torch.cuda.empty_cache()` / `torch.mps.empty_cache()` quando disponíveis.
+
+### 3.3 Pipeline de Separação em Três Estágios (12+ Camadas Especializadas)
+1. **Estágio 1 — Separação Macro (6 stems):** decompõe o master em `vocals`, `drums`, `bass`, `guitar`, `piano` e `other` com conservação de energia (`other = master - soma(demais)`) e perfis selecionáveis: `fast` (Rápido), `balanced` (Equilibrado) e `maximum` (Máximo).
+2. **Estágio 2 — Sub-Separação Automática (10 sub-camadas especializadas):**
+   - **Vocais:** divide `vocals` em `lead_vocals` e `backing_vocals`, com opção `dereverb_vocals` para atenuação de reverberação.
+   - **Bateria:** divide `drums` em `kick`, `snare`, `hihat`, `toms`, `cymbals_percussion` e `drums_residual` (subtração exata preservando todos os transientes).
+   - **Baixo (Fase Linear em $90\text{ Hz}$):** divide `bass` em `sub_bass` (`< 90 Hz`) e `mid_bass` (`>= 90 Hz`) via filtro FIR simétrico passa-baixas de fase linear + complemento exato $h_{\text{HP}}[n] = \delta[n - M] - h_{\text{LP}}[n]$, garantindo erro de reconstrução inferior a $-60\text{ dB}$ (tipicamente $<-130\text{ dB}$ em 24-bit).
+3. **Estágio 3 — Extração Guiada por Texto e Subtração Exata do Residual:**
+   - Extrai qualquer camada descrita por texto (`leads`, `synths`, `pads`, `arpejos`, `cordas`, `metais`, `efeitos`, ou prompt livre) da faixa `other` ou de qualquer faixa residual, na música inteira ou em um trecho específico (`[start_sample, end_sample)`).
+   - Atualiza a faixa de origem pela subtração ponto a ponto ($\text{residual}[n] = \text{origem}[n] - \text{extraído}[n]$), evitando duplicação sonora e mantendo reconstrução matemática exata mesmo após extrações consecutivas.
+   - Com `deep_synth_decomposition=true` no envio, dispara automaticamente buscas por leads melódicos, pads, arpejos e efeitos, descartando camadas silenciosas abaixo de $-48\text{ dBFS}$.
+   - Toda extração sob demanda grava backup atômico em `backups/<extraction_id>/source_backup.wav` para permitir **Desfazer** com restauração exata.
 
 ---
 
@@ -119,10 +131,12 @@ O módulo `backend/app/ai/device.py` resolve o dispositivo de execução dinamic
         ├── master/
         │   └── master_44100_24bit.wav        # Master padronizado (44100 Hz, 24-bit, Stereo)
         ├── stems/
-        │   ├── vocals.wav                    # Stems e sub-stems (44100 Hz, 24-bit, Stereo, mesmo num_samples)
-        │   ├── drums.wav
-        │   ├── bass.wav
-        │   └── other.wav
+        │   ├── stage1/                       # 6 stems macro (vocals, drums, bass, guitar, piano, other)
+        │   ├── stage2/                       # Sub-stems (lead/backing, kick/snare/hihat/toms/cymbals/residual, sub_bass/mid_bass)
+        │   └── stage3/                       # Camadas extraídas sob demanda por descrição textual
+        ├── backups/
+        │   └── <extraction_id>/
+        │       └── source_backup.wav         # Backup atômico da faixa residual para Desfazer extração
         └── peaks/
             └── master_peaks.json             # Envelope de picos normalizados para renderização rápida da waveform
 ```
@@ -142,7 +156,7 @@ erDiagram
     PROJECT ||--|| BEAT_GRID : "define"
     BEAT_GRID ||--o{ BEAT_MARKER : "lista"
     PROJECT ||--|| MIXER_CHANNEL_STATE : "master_mixer"
-    PROJECT ||--o{ PROCESSING_JOB : "executa"
+    PROJECT ||--o{ EXTRACTION_BACKUP_RECORD : "undo_history"
 ```
 
 ### Entidades Principais
@@ -150,16 +164,10 @@ erDiagram
   - Identificação: `id`, `name`, `status` (`queued`, `processing`, `ready`, `error`), `created_at`, `updated_at`.
   - Áudio: `original_filename`, `original_format`, `source_audio_path`, `master_audio_path`, `sample_rate` (`44100`), `bit_depth` (`24`), `channels` (`2`), `num_samples`, `duration_seconds`, `file_size_bytes`, `waveform_peaks`.
   - Musicalidade: `beat_grid` (inclui `bpm`, `bpm_confidence`, `time_signature_numerator`, `time_signature_denominator`, `musical_key`, `musical_scale`, `key_confidence`, `beats[]`).
-  - Sessão DAW: `tracks[]`, `master_mixer`, `warnings[]`, `error_message`.
+  - Sessão DAW: `separation_options`, `tracks[]`, `extraction_history[]`, `discarded_layers[]`, `master_mixer`, `warnings[]`, `error_message`.
 - **`Track`** (Faixas e Sub-faixas):
-  - `id`, `project_id`, `parent_track_id` (`null` para faixa raiz, ID da faixa pai para sub-faixa), `name`, `role` (`master`, `vocals`, `lead_vocals`, `backing_vocals`, `drums`, `kick`, `snare`, `hihat`, `percussion`, `bass`, `other`, `guitar`, `piano`, `synth`, `custom`), `color`, `order_index`, `is_subtrack`, `audio_path`, `sample_rate`, `bit_depth`, `channels`, `num_samples`, `waveform_peaks`, `mixer` (`MixerChannelState`), `clips[]`.
-- **`TimelineClip`**:
-  - `id`, `track_id`, `name`, `source_audio_path`, `start_sample`, `start_beat`, `duration_samples`, `offset_samples`, `gain_db`, `fade_in_samples`, `fade_out_samples`, `time_stretch_ratio`, `pitch_semitones`, `muted`, `color`.
-- **`BeatGrid` & `BeatMarker`**:
-  - `bpm`, `bpm_confidence`, `time_signature_numerator`, `time_signature_denominator`, `musical_key`, `musical_scale`, `key_confidence`.
-  - Cada `BeatMarker`: `index`, `time_seconds`, `sample_position`, `bar_number`, `beat_in_bar`, `is_downbeat`.
-- **`MixerChannelState`**:
-  - `volume_db` (padrão `0.0`), `pan` (`-1.0` a `1.0`), `mute`, `solo`, `eq_low_db`, `eq_mid_db`, `eq_high_db`, `high_pass_hz`, `low_pass_hz`, `send_reverb`, `send_delay`, `phase_invert`.
+  - `id`, `project_id`, `parent_track_id`, `name`, `role`, `stage` (`0..3`), `color`, `order_index`, `is_subtrack`, `is_residual`, `is_leaf`, `audio_path`, `sample_rate`, `bit_depth`, `channels`, `num_samples`, `rms_dbfs`, `peak_dbfs`, `model_used`, `separation_profile`, `dereverb_applied`, `crossover_hz`, `source_prompt`, `extraction_id`, `extraction_region`, `waveform_peaks`, `mixer`, `clips[]`.
+- **`TimelineClip`**, **`BeatGrid` / `BeatMarker`**, **`MixerChannelState`**, **`ExtractionBackupRecord`** e **`DiscardedLayerRecord`**.
 
 ---
 
@@ -167,11 +175,14 @@ erDiagram
 
 ### 6.1 Endpoints REST (`/api/v1`)
 - `GET /api/v1/system/health`: retorna estado do servidor, disponibilidade de `ffmpeg`/`ffprobe`, acelerador detectado (`cuda`/`mps`/`cpu`), flag `mock_ai_mode` e lista de `warnings[]` amigáveis.
-- `POST /api/v1/projects/upload`: recebe `multipart/form-data` (WAV, MP3, FLAC), valida extensão, persiste o arquivo em `source/`, registra o projeto, enfileira o job assíncrono e retorna `202 Accepted` com `{ project, job_id }`.
+- `POST /api/v1/projects/upload`: recebe `multipart/form-data` (WAV, MP3, FLAC) + opções (`auto_separate`, `separation_profile`, `dereverb_vocals`, `deep_synth_decomposition`), padroniza em `44.1 kHz / 24-bit` e dispara o pipeline em 3 estágios de forma assíncrona.
+- `POST /api/v1/projects/{project_id}/separate`: executa ou reexecuta o pipeline completo em 3 estágios de forma assíncrona (`202 Accepted`).
+- `POST /api/v1/projects/{project_id}/extract`: executa extração assíncrona sob demanda guiada por texto (`prompt`, `source_track_id`, região opcional `start_sample`/`end_sample` ou `start_seconds`/`end_seconds`), criando backup atômico para desfazer e atualizando o residual por subtração exata (`202 Accepted`).
+- `POST /api/v1/projects/{project_id}/extractions/{extraction_id}/undo` e `POST /api/v1/projects/{project_id}/extractions/undo`: desfaz a extração restaurando bit-a-bit o áudio e metadados da faixa residual a partir do backup.
 - `GET /api/v1/projects`: lista projetos recentes ordenados por `updated_at DESC`.
-- `GET /api/v1/projects/{project_id}`: retorna o estado completo do projeto (incluindo faixas, sub-faixas, clips, beat grid e mixer).
+- `GET /api/v1/projects/{project_id}`: retorna o estado completo do projeto (incluindo todas as faixas, sub-faixas, histórico de extrações e camadas descartadas).
 - `DELETE /api/v1/projects/{project_id}`: remove o projeto do SQLite e limpa sua pasta em disco.
-- `GET /api/v1/projects/{project_id}/audio/stream`: serve `master_44100_24bit.wav` (ou stem via query `?track_id=...`) com suporte completo a `Accept-Ranges: bytes` e **`HTTP 206 Partial Content`** em chunks de 64 KB para reprodução e busca instantâneas.
+- `GET /api/v1/projects/{project_id}/audio/stream`: serve `master_44100_24bit.wav` ou qualquer stem/sub-stem via `?track_id=...` com suporte completo a `Accept-Ranges: bytes` e **`HTTP 206 Partial Content`**.
 
 ### 6.2 Protocolo WebSocket em Tempo Real
 - `WS /api/v1/ws/events`: canal global para a tela inicial de estúdio (recebe `system_status` imediatamente ao conectar e todos os eventos de jobs em andamento).

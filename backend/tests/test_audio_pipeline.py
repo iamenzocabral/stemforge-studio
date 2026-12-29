@@ -102,6 +102,7 @@ def test_full_ingestion_standardization_streaming_and_websocket(tmp_path: Path) 
             upload_resp = client.post(
                 "/api/v1/projects/upload",
                 files={"file": ("synth_session_48k_mono.wav", wav_bytes, "audio/wav")},
+                data={"auto_separate": "false"},
             )
             assert upload_resp.status_code == 202
             upload_data = upload_resp.json()
