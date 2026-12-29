@@ -1,0 +1,1 @@
+"""StemForge Studio backend package."""
