@@ -14,6 +14,11 @@ import soundfile as sf
 from app.ai.device import release_compute_memory
 from app.ai.dsp_utils import compute_level_metrics
 from app.ai.pipeline import ThreeStageSeparationPipeline
+from app.audio.analyzer import (
+    analyze_musical_structure,
+    compute_multires_peaks,
+    save_peaks_pyramid,
+)
 from app.audio.diagnostics import inspect_system_health
 from app.audio.processor import (
     AudioInvariantError,
@@ -350,7 +355,60 @@ class AudioJobQueue:
                     expected_n,
                 )
 
+        await self._run_analysis_and_multires_peaks(
+            project=project,
+            job_id=job_id,
+            master_path=master_path,
+            dirs=dirs,
+            warnings=warnings,
+        )
         release_compute_memory()
+
+    async def _run_analysis_and_multires_peaks(
+        self,
+        *,
+        project: Project,
+        job_id: str,
+        master_path: Path,
+        dirs: dict[str, Path],
+        warnings: list[SystemWarning],
+    ) -> None:
+        """Run automatic BPM, harmonic-only key/scale, section detection, and 3-resolution peak generation."""
+        await self._emit(
+            project_id=project.id,
+            job_id=job_id,
+            stage=JobStage.ANALYZING,
+            stage_label="Analisando BPM, tonalidade harmônica, seções e picos multi-resolução",
+            progress=92,
+            status=ProjectStatus.PROCESSING,
+            message="Mapeando grade de batidas, tonalidade sem bateria, seções e picos para zoom fluido.",
+            warnings=warnings,
+            project=project,
+        )
+
+        beat_grid = await asyncio.to_thread(
+            analyze_musical_structure,
+            master_wav_path=master_path,
+            tracks=project.tracks,
+            num_samples=project.num_samples,
+            sample_rate=project.sample_rate,
+        )
+        project.beat_grid = beat_grid
+
+        peaks_dir = dirs["peaks"]
+        for trk in project.tracks:
+            if not trk.audio_path or not Path(trk.audio_path).exists():
+                continue
+            pyramid = await asyncio.to_thread(
+                compute_multires_peaks,
+                Path(trk.audio_path),
+                trk.id,
+            )
+            peak_file = await asyncio.to_thread(save_peaks_pyramid, pyramid, peaks_dir)
+            trk.peaks_file_path = str(peak_file)
+            trk.waveform_peaks = pyramid.overview
+            if trk.role == TrackRole.MASTER:
+                project.waveform_peaks = pyramid.overview
 
     async def _process_ingest_job(self, job: IngestJob) -> None:
         project = await self.repository.get_project(job.project_id)
@@ -406,21 +464,7 @@ class AudioJobQueue:
                 if not any(existing.code == w.code for existing in warnings):
                     warnings.append(w)
 
-            await self._emit(
-                project_id=project.id,
-                job_id=job.job_id,
-                stage=JobStage.ANALYZING,
-                stage_label="Extraindo forma de onda, BPM e tonalidade",
-                progress=44,
-                status=ProjectStatus.PROCESSING,
-                message=f"Áudio padronizado ({specs.num_samples:,} samples). Gerando picos e grade de batidas.",
-                warnings=warnings,
-                project=project,
-            )
-
-            peaks = await asyncio.to_thread(compute_waveform_peaks, master_path, 120)
-            beat_grid = await asyncio.to_thread(estimate_initial_beat_grid, master_path, specs)
-
+            peaks = await asyncio.to_thread(compute_waveform_peaks, master_path, 128)
             peaks_path = dirs["peaks"] / "master_peaks.json"
             peaks_path.write_text(json.dumps({"peaks": peaks}), encoding="utf-8")
 
@@ -477,7 +521,6 @@ class AudioJobQueue:
             project.duration_seconds = specs.duration_seconds
             project.file_size_bytes = master_path.stat().st_size
             project.waveform_peaks = peaks
-            project.beat_grid = beat_grid
             project.tracks = [master_track]
             project.warnings = warnings
 
@@ -490,15 +533,23 @@ class AudioJobQueue:
                     options=project.separation_options,
                     warnings=warnings,
                 )
+            else:
+                await self._run_analysis_and_multires_peaks(
+                    project=project,
+                    job_id=job.job_id,
+                    master_path=master_path,
+                    dirs=dirs,
+                    warnings=warnings,
+                )
 
             await self._emit(
                 project_id=project.id,
                 job_id=job.job_id,
                 stage=JobStage.FINALIZING,
                 stage_label="Organizando sessão DAW em disco",
-                progress=95,
+                progress=96,
                 status=ProjectStatus.PROCESSING,
-                message="Persistindo faixas, sub-faixas, clips, mixer e manifesto project.json.",
+                message="Persistindo faixas, sub-faixas, grade musical, picos e manifesto project.json.",
                 warnings=warnings,
                 project=project,
             )

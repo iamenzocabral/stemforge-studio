@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { DawWorkspace } from './components/DawWorkspace';
 import { JobProgressPanel } from './components/JobProgressPanel';
 import { RecentProjects } from './components/RecentProjects';
 import { SystemAlerts } from './components/SystemAlerts';
@@ -41,6 +42,7 @@ export function App() {
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [latestJobEvent, setLatestJobEvent] = useState<JobProgressEvent | null>(null);
   const [refreshToken, setRefreshToken] = useState(0);
+  const [activeDawProjectId, setActiveDawProjectId] = useState<string | null>(null);
 
   const refreshProjects = useCallback(async () => {
     try {
@@ -108,6 +110,9 @@ export function App() {
     try {
       await deleteProjectById(projectId);
       setProjects((prev) => prev.filter((p) => p.id !== projectId));
+      if (activeDawProjectId === projectId) {
+        setActiveDawProjectId(null);
+      }
     } catch (err) {
       setUploadError(err instanceof Error ? err.message : 'Não foi possível excluir o projeto.');
     }
@@ -125,34 +130,45 @@ export function App() {
       <main className="studio-main">
         <SystemAlerts warnings={activeWarnings} />
 
-        <div className="studio-workbench">
-          <div className="workbench-column">
-            <UploadDropzone
-              isUploading={isUploading}
-              supportedFormats={health?.supported_formats ?? ['WAV', 'MP3', 'FLAC']}
-              onFileSelected={(file, opts) => void handleFileSelected(file, opts)}
-              errorMessage={uploadError}
-            />
-            <JobProgressPanel event={latestJobEvent} />
-          </div>
+        {activeDawProjectId ? (
+          <DawWorkspace
+            projectId={activeDawProjectId}
+            onBack={() => {
+              setActiveDawProjectId(null);
+              void refreshProjects();
+            }}
+          />
+        ) : (
+          <div className="studio-workbench">
+            <div className="workbench-column">
+              <UploadDropzone
+                isUploading={isUploading}
+                supportedFormats={health?.supported_formats ?? ['WAV', 'MP3', 'FLAC']}
+                onFileSelected={(file, opts) => void handleFileSelected(file, opts)}
+                errorMessage={uploadError}
+              />
+              <JobProgressPanel event={latestJobEvent} />
+            </div>
 
-          <div className="workbench-column">
-            <RecentProjects
-              projects={projects}
-              loading={loadingProjects}
-              refreshToken={refreshToken}
-              onDeleteProject={(id) => void handleDeleteProject(id)}
-              onProjectMutated={() => {
-                void refreshProjects();
-                setRefreshToken((n) => n + 1);
-              }}
-            />
+            <div className="workbench-column">
+              <RecentProjects
+                projects={projects}
+                loading={loadingProjects}
+                refreshToken={refreshToken}
+                onOpenDaw={(id) => setActiveDawProjectId(id)}
+                onDeleteProject={(id) => void handleDeleteProject(id)}
+                onProjectMutated={() => {
+                  void refreshProjects();
+                  setRefreshToken((n) => n + 1);
+                }}
+              />
+            </div>
           </div>
-        </div>
+        )}
       </main>
 
       <footer className="studio-footer">
-        <span>StemForge Studio · Pipeline 3 Estágios (12+ Camadas + Extração Sob Demanda)</span>
+        <span>StemForge Studio · Cérebro Rítmico/Harmônico + Motor Multitrack DAW</span>
         <span>Invariante Ativo: 44100 Hz · 24-bit PCM · Stereo · Alinhamento Exato de Fase</span>
       </footer>
     </div>

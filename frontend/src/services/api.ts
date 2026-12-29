@@ -109,6 +109,53 @@ export async function undoExtraction(
   return res.json();
 }
 
+export async function updateBeatGrid(
+  projectId: string,
+  payload: import('../types/studio').BeatGridUpdateRequest,
+): Promise<Project> {
+  const res = await fetch(`${API_BASE}/projects/${encodeURIComponent(projectId)}/analysis/beatgrid`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorDetail(res, `Falha ao atualizar grade musical (${res.status}).`));
+  }
+  return res.json();
+}
+
+export async function fetchTrackPeaks(
+  projectId: string,
+  trackId: string,
+): Promise<import('../types/studio').WaveformPeaksPyramid> {
+  const res = await fetch(
+    `${API_BASE}/projects/${encodeURIComponent(projectId)}/peaks/${encodeURIComponent(trackId)}`,
+  );
+  if (!res.ok) {
+    throw new Error(await parseErrorDetail(res, `Falha ao carregar picos da faixa (${res.status}).`));
+  }
+  return res.json();
+}
+
+export async function saveDawSession(
+  projectId: string,
+  payload: {
+    tracks?: Project['tracks'];
+    master_mixer?: Project['master_mixer'];
+    beat_grid?: Project['beat_grid'];
+  },
+): Promise<Project> {
+  const res = await fetch(`${API_BASE}/projects/${encodeURIComponent(projectId)}/session`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorDetail(res, `Falha ao salvar sessão DAW (${res.status}).`));
+  }
+  return res.json();
+}
+
 export async function deleteProjectById(projectId: string): Promise<void> {
   const res = await fetch(`${API_BASE}/projects/${encodeURIComponent(projectId)}`, {
     method: 'DELETE',

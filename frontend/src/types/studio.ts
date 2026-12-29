@@ -65,6 +65,7 @@ export interface MixerChannelState {
   eq_low_db: number;
   eq_mid_db: number;
   eq_high_db: number;
+  dj_filter: number;
   high_pass_hz?: number | null;
   low_pass_hz?: number | null;
   send_reverb: number;
@@ -81,15 +82,55 @@ export interface BeatMarker {
   is_downbeat: boolean;
 }
 
+export type SectionType = 'intro' | 'verse' | 'chorus' | 'drop' | 'bridge' | 'outro';
+
+export interface SongSection {
+  id: string;
+  label: string;
+  section_type: SectionType;
+  start_seconds: number;
+  end_seconds: number;
+  start_sample: number;
+  end_sample: number;
+  start_bar: number;
+  end_bar: number;
+  energy_db: number;
+  color: string;
+}
+
 export interface BeatGrid {
   bpm: number;
+  detected_bpm: number;
+  tempo_multiplier: number;
   bpm_confidence: number;
+  downbeat_offset_seconds: number;
+  downbeat_offset_samples: number;
   time_signature_numerator: number;
   time_signature_denominator: number;
   musical_key: string;
   musical_scale: string;
   key_confidence: number;
+  harmonic_sources_used: string[];
   beats: BeatMarker[];
+  sections: SongSection[];
+}
+
+export interface WaveformPeaksPyramid {
+  track_id: string;
+  num_samples: number;
+  sample_rate: number;
+  overview: number[];
+  medium: number[];
+  detail: number[];
+}
+
+export interface BeatGridUpdateRequest {
+  bpm?: number;
+  tempo_multiplier?: number;
+  downbeat_offset_seconds?: number;
+  time_signature_numerator?: number;
+  musical_key?: string;
+  musical_scale?: string;
 }
 
 export interface TimelineClip {

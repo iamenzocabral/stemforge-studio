@@ -11,6 +11,7 @@ interface RecentProjectsProps {
   projects: ProjectSummary[];
   loading: boolean;
   refreshToken: number;
+  onOpenDaw: (projectId: string) => void;
   onDeleteProject: (projectId: string) => void;
   onProjectMutated: () => void;
 }
@@ -45,6 +46,7 @@ export function RecentProjects({
   projects,
   loading,
   refreshToken,
+  onOpenDaw,
   onDeleteProject,
   onProjectMutated,
 }: RecentProjectsProps) {
@@ -534,6 +536,16 @@ export function RecentProjects({
                     <span className={`status-badge status-badge--${project.status}`}>
                       {formatStatusLabel(project.status)}
                     </span>
+                    {project.status === 'ready' && (
+                      <button
+                        type="button"
+                        id={`open-daw-${project.id}`}
+                        className="btn-primary btn-primary--sm"
+                        onClick={() => onOpenDaw(project.id)}
+                      >
+                        Abrir na DAW
+                      </button>
+                    )}
                     {project.status === 'ready' && project.leaf_track_count > 0 && (
                       <button
                         type="button"

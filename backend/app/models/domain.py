@@ -93,13 +93,14 @@ class SystemWarning(BaseModel):
 class MixerChannelState(BaseModel):
     """Per-track or master DAW mixer channel strip configuration."""
 
-    volume_db: float = Field(default=0.0, ge=-60.0, le=12.0)
+    volume_db: float = Field(default=0.0, ge=-60.0, le=6.0)
     pan: float = Field(default=0.0, ge=-1.0, le=1.0)
     mute: bool = False
     solo: bool = False
     eq_low_db: float = Field(default=0.0, ge=-18.0, le=18.0)
     eq_mid_db: float = Field(default=0.0, ge=-18.0, le=18.0)
     eq_high_db: float = Field(default=0.0, ge=-18.0, le=18.0)
+    dj_filter: float = Field(default=0.0, ge=-1.0, le=1.0)
     high_pass_hz: Optional[float] = Field(default=None, ge=20.0, le=20000.0)
     low_pass_hz: Optional[float] = Field(default=None, ge=20.0, le=20000.0)
     send_reverb: float = Field(default=0.0, ge=0.0, le=1.0)
@@ -118,17 +119,78 @@ class BeatMarker(BaseModel):
     is_downbeat: bool = False
 
 
-class BeatGrid(BaseModel):
-    """Tempo, time signature, musical key, and sample-aligned beat grid."""
+class SectionType(str, Enum):
+    INTRO = "intro"
+    VERSE = "verse"
+    CHORUS = "chorus"
+    DROP = "drop"
+    BRIDGE = "bridge"
+    OUTRO = "outro"
 
-    bpm: float = Field(default=120.0, gt=20.0, lt=300.0)
+
+class SongSection(BaseModel):
+    """Automatically detected musical section aligned to bar boundaries."""
+
+    id: str
+    label: str
+    section_type: SectionType
+    start_seconds: float = Field(ge=0.0)
+    end_seconds: float = Field(gt=0.0)
+    start_sample: int = Field(ge=0)
+    end_sample: int = Field(gt=0)
+    start_bar: int = Field(ge=1)
+    end_bar: int = Field(ge=1)
+    energy_db: float = -60.0
+    color: str = "#4ea1e8"
+
+
+class BeatGrid(BaseModel):
+    """Tempo, time signature, downbeat offset, musical key/scale, beat grid, and song sections."""
+
+    bpm: float = Field(default=120.0, gt=20.0, lt=360.0)
+    detected_bpm: float = Field(default=120.0, gt=20.0, lt=360.0)
+    tempo_multiplier: float = Field(default=1.0, gt=0.25, lt=4.0)
     bpm_confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    downbeat_offset_seconds: float = Field(default=0.0, ge=0.0)
+    downbeat_offset_samples: int = Field(default=0, ge=0)
     time_signature_numerator: int = Field(default=4, ge=1, le=16)
     time_signature_denominator: int = Field(default=4, ge=1, le=16)
     musical_key: str = "C"
     musical_scale: str = "major"
     key_confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    harmonic_sources_used: list[str] = Field(default_factory=list)
     beats: list[BeatMarker] = Field(default_factory=list)
+    sections: list[SongSection] = Field(default_factory=list)
+
+
+class WaveformPeaksPyramid(BaseModel):
+    """Pre-computed multi-resolution normalized peak envelopes for instant DAW zoom."""
+
+    track_id: str
+    num_samples: int
+    sample_rate: int = TARGET_SAMPLE_RATE
+    overview: list[float] = Field(default_factory=list)
+    medium: list[float] = Field(default_factory=list)
+    detail: list[float] = Field(default_factory=list)
+
+
+class BeatGridUpdateRequest(BaseModel):
+    """Manual BPM, half/double-time multiplier, or downbeat offset adjustment."""
+
+    bpm: Optional[float] = Field(default=None, gt=20.0, lt=360.0)
+    tempo_multiplier: Optional[float] = Field(default=None, gt=0.25, lt=4.0)
+    downbeat_offset_seconds: Optional[float] = Field(default=None, ge=0.0)
+    time_signature_numerator: Optional[int] = Field(default=None, ge=1, le=16)
+    musical_key: Optional[str] = None
+    musical_scale: Optional[str] = None
+
+
+class SessionUpdateRequest(BaseModel):
+    """Persist edited DAW tracks (clips & mixer strips), master mixer, and beat grid."""
+
+    tracks: Optional[list["Track"]] = None
+    master_mixer: Optional[MixerChannelState] = None
+    beat_grid: Optional[BeatGrid] = None
 
 
 class TimelineClip(BaseModel):
@@ -224,6 +286,7 @@ class Track(BaseModel):
     source_prompt: Optional[str] = None
     extraction_id: Optional[str] = None
     extraction_region: Optional[ExtractionRegion] = None
+    peaks_file_path: Optional[str] = None
     waveform_peaks: list[float] = Field(default_factory=list)
     mixer: MixerChannelState = Field(default_factory=MixerChannelState)
     clips: list[TimelineClip] = Field(default_factory=list)
@@ -387,3 +450,7 @@ class JobProgressEvent(BaseModel):
     warnings: list[SystemWarning] = Field(default_factory=list)
     project: Optional[ProjectSummary] = None
     timestamp: datetime = Field(default_factory=utc_now)
+
+
+SessionUpdateRequest.model_rebuild()
+

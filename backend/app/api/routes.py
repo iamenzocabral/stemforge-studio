@@ -23,6 +23,12 @@ from fastapi import (
     status,
 )
 
+from app.audio.analyzer import (
+    compute_multires_peaks,
+    load_peaks_pyramid,
+    recompute_beat_grid_manual,
+    save_peaks_pyramid,
+)
 from app.audio.diagnostics import inspect_system_health
 from app.audio.processor import validate_audio_invariant
 from app.audio.streaming import build_audio_stream_response
@@ -37,6 +43,7 @@ from app.jobs.queue import AudioJobQueue
 from app.jobs.ws_manager import WebSocketManager
 from app.models.domain import (
     AsyncJobResponse,
+    BeatGridUpdateRequest,
     ExtractLayerRequest,
     Project,
     ProjectStatus,
@@ -44,10 +51,12 @@ from app.models.domain import (
     SeparateRequest,
     SeparationOptions,
     SeparationProfile,
+    SessionUpdateRequest,
     SystemHealth,
     TrackRole,
     UndoExtractionResponse,
     UploadResponse,
+    WaveformPeaksPyramid,
 )
 
 router = APIRouter(prefix="/api/v1")
@@ -423,6 +432,98 @@ async def undo_specific_extraction(
     request: Request,
 ) -> UndoExtractionResponse:
     return await _undo_extraction_impl(project_id, extraction_id, request)
+
+
+@router.patch("/projects/{project_id}/analysis/beatgrid", response_model=Project)
+async def update_project_beat_grid(
+    project_id: str,
+    payload: BeatGridUpdateRequest,
+    request: Request,
+) -> Project:
+    """Adjust BPM manually, apply half/double-time multiplier, or shift bar 1 downbeat offset."""
+    _, repository, job_queue, _ = _get_runtime(request)
+    project = await repository.get_project(project_id)
+    if project is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Projeto '{project_id}' não encontrado.",
+        )
+
+    master_path = Path(project.master_audio_path) if project.master_audio_path else None
+    project.beat_grid = recompute_beat_grid_manual(
+        current=project.beat_grid,
+        master_wav_path=master_path,
+        num_samples=project.num_samples,
+        sample_rate=project.sample_rate,
+        bpm=payload.bpm,
+        tempo_multiplier=payload.tempo_multiplier,
+        downbeat_offset_seconds=payload.downbeat_offset_seconds,
+        time_signature_numerator=payload.time_signature_numerator,
+        musical_key=payload.musical_key,
+        musical_scale=payload.musical_scale,
+    )
+    await repository.save_project(project)
+    await job_queue.emit_project_refresh(
+        project,
+        f"Grade musical atualizada: {project.beat_grid.bpm:.1f} BPM · Offset {project.beat_grid.downbeat_offset_seconds * 1000:.0f} ms.",
+    )
+    return project
+
+
+@router.get("/projects/{project_id}/peaks/{track_id}", response_model=WaveformPeaksPyramid)
+async def get_track_multires_peaks(
+    project_id: str,
+    track_id: str,
+    request: Request,
+) -> WaveformPeaksPyramid:
+    """Serve pre-computed multi-resolution (overview/medium/detail) peak pyramid for instant DAW zoom."""
+    _, repository, _, _ = _get_runtime(request)
+    project = await repository.get_project(project_id)
+    if project is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Projeto '{project_id}' não encontrado.",
+        )
+    track = next((t for t in project.tracks if t.id == track_id), None)
+    if track is None or not track.audio_path:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Faixa '{track_id}' não encontrada neste projeto.",
+        )
+
+    dirs = repository.ensure_project_dirs(project_id)
+    cached = load_peaks_pyramid(dirs["peaks"], track_id)
+    if cached is not None:
+        return cached
+
+    pyramid = compute_multires_peaks(Path(track.audio_path), track_id)
+    save_peaks_pyramid(pyramid, dirs["peaks"])
+    return pyramid
+
+
+@router.put("/projects/{project_id}/session", response_model=Project)
+async def save_daw_session(
+    project_id: str,
+    payload: SessionUpdateRequest,
+    request: Request,
+) -> Project:
+    """Persist DAW timeline clips, mixer channel strips, master mixer, and beat grid."""
+    _, repository, _, _ = _get_runtime(request)
+    project = await repository.get_project(project_id)
+    if project is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Projeto '{project_id}' não encontrado.",
+        )
+    if payload.tracks is not None:
+        project.tracks = payload.tracks
+    if payload.master_mixer is not None:
+        project.master_mixer = payload.master_mixer
+    if payload.beat_grid is not None:
+        project.beat_grid = payload.beat_grid
+
+    await repository.save_project(project)
+    return project
 
 
 @router.get("/projects/{project_id}/audio/stream")
