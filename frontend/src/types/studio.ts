@@ -133,6 +133,18 @@ export interface BeatGridUpdateRequest {
   musical_scale?: string;
 }
 
+export type GridDivision =
+  | 'off'
+  | '1/16'
+  | '1/8'
+  | '1/4'
+  | '1/2'
+  | '1bar'
+  | '2bars'
+  | '4bars';
+
+export type TrackFolderId = 'vocals' | 'drums' | 'bass' | 'synths' | 'fx';
+
 export interface TimelineClip {
   id: string;
   track_id: string;
@@ -147,8 +159,39 @@ export interface TimelineClip {
   fade_out_samples: number;
   time_stretch_ratio: number;
   pitch_semitones: number;
+  reversed?: boolean;
+  processed_cache_key?: string | null;
+  processed_stream_url?: string | null;
   muted: boolean;
   color: string;
+}
+
+export interface TransformAudioRequest {
+  scope: 'clip' | 'track' | 'remix';
+  track_id?: string;
+  clip_id?: string;
+  pitch_semitones: number;
+  speed_ratio: number;
+  reversed: boolean;
+  offset_samples?: number;
+  duration_samples?: number;
+}
+
+export interface TransformAudioResponse {
+  cache_key: string;
+  cached: boolean;
+  engine_used: string;
+  stream_url: string;
+  audio_path: string;
+  sample_rate: number;
+  bit_depth: number;
+  channels: number;
+  num_samples: number;
+  duration_seconds: number;
+  pitch_semitones: number;
+  speed_ratio: number;
+  reversed: boolean;
+  waveform_peaks: number[];
 }
 
 export interface ExtractionRegion {

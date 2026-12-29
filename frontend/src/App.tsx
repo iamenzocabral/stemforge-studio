@@ -133,6 +133,7 @@ export function App() {
         {activeDawProjectId ? (
           <DawWorkspace
             projectId={activeDawProjectId}
+            refreshToken={refreshToken}
             onBack={() => {
               setActiveDawProjectId(null);
               void refreshProjects();

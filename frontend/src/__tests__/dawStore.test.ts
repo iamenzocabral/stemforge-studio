@@ -313,3 +313,59 @@ describe('DawStore clip editing, Undo/Redo, and 16-track Mute/Solo rules', () =>
     expect(ticks[0].frequencyHz).toBeGreaterThan(ticks[1].frequencyHz);
   });
 });
+
+describe('Rhythmic Grid (1/16..4 bars), Folders, Multi-Track Block Selection & Offline Transforms', () => {
+  it('snaps accurately across 1/16 to 4 bars, groups tracks into 5 folders, and supports multi-track block edits with Undo', async () => {
+    const {
+      formatBarsBeats,
+      groupTracksIntoFolders,
+      mapMusicalTermPreview,
+      snapSampleToGridDivision,
+    } = await import('../audio/audioMath');
+
+    const sr = ENGINE_SAMPLE_RATE;
+    const bpm = 120; // 1 beat = 0.5s = 22050 samples; 1/16 = 5512.5 samples; 4 bars = 16 beats = 352800 samples
+    expect(snapSampleToGridDivision(5600, bpm, '1/16', 0, sr, 4)).toBe(5513);
+    expect(snapSampleToGridDivision(340000, bpm, '4bars', 0, sr, 4)).toBe(352800);
+    expect(formatBarsBeats(2.0, 120, 0, 4)).toBe('002:1:1');
+
+    // PT/EN musical term preview
+    expect(mapMusicalTermPreview('solo de guitarra').label).toBe('Solo de Guitarra');
+    expect(mapMusicalTermPreview('ad-libs vocais').label).toBe('Ad-Libs Vocais');
+    expect(mapMusicalTermPreview('risers fx').label).toBe('Risers & FX');
+
+    const store = new DawStore(makeMockProject(6));
+    // Group tracks into color-coded folders
+    const folders = groupTracksIntoFolders(store.getState().present.tracks);
+    expect(folders.length).toBeGreaterThanOrEqual(3);
+
+    // Rename track + Undo
+    store.renameTrack('trk_1', 'Bumbo Principal');
+    expect(store.getState().present.tracks[0].name).toBe('Bumbo Principal');
+    store.undo();
+    expect(store.getState().present.tracks[0].name).toBe('Stem 1');
+
+    // Multi-track block selection across tracks 1..3 + batch cut + batch mute + Undo
+    const count = store.selectBlockInRange(['trk_1', 'trk_2', 'trk_3'], 0, sr * 4);
+    expect(count).toBe(3);
+
+    store.setGridDivision('1/4');
+    const cutCount = store.splitSelectedClipsAtSample(sr * 2);
+    expect(cutCount).toBe(3);
+    expect(store.getState().present.tracks[0].clips).toHaveLength(2);
+    expect(store.getState().present.tracks[1].clips).toHaveLength(2);
+    expect(store.getState().present.tracks[2].clips).toHaveLength(2);
+
+    // Single Undo reverses the entire 3-track batch cut atomically!
+    store.undo();
+    expect(store.getState().present.tracks[0].clips).toHaveLength(1);
+    expect(store.getState().present.tracks[1].clips).toHaveLength(1);
+    expect(store.getState().present.tracks[2].clips).toHaveLength(1);
+
+    // Global remix speed ratio clamped to [0.5, 2.0]
+    store.setGlobalSpeedRatio(1.25);
+    expect(store.getState().globalSpeedRatio).toBe(1.25);
+    store.setGlobalSpeedRatio(3.0);
+    expect(store.getState().globalSpeedRatio).toBe(2.0);
+  });
+});

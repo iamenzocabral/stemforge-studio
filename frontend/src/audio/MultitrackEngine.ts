@@ -85,6 +85,7 @@ export class MultitrackEngine {
 
   private metronomeEnabled = false;
   private metronomeVolume = 0.35;
+  private globalSpeedRatio = 1.0;
 
   private schedulerTimer: number | null = null;
   private rafId: number | null = null;
@@ -93,6 +94,51 @@ export class MultitrackEngine {
 
   public setTelemetryListener(listener: ((telemetry: EngineFrameTelemetry) => void) | null): void {
     this.onTelemetry = listener;
+  }
+
+  public setGlobalSpeedRatio(ratio: number): void {
+    const clamped = Math.max(0.5, Math.min(2.0, ratio));
+    if (Math.abs(clamped - this.globalSpeedRatio) < 0.001) return;
+    if (this.isPlaying && this.ctx) {
+      // Preserve current playhead cleanly while smoothly re-anchoring playback clock
+      const currentPos = this.getCurrentSongTime();
+      this.globalSpeedRatio = clamped;
+      void this.play(currentPos);
+    } else {
+      this.globalSpeedRatio = clamped;
+    }
+  }
+
+  /** Load an offline cached pitch/speed/reverse WAV into memory for clip playback without stopping transport. */
+  public async loadTransformedBuffer(cacheKey: string, streamUrl: string): Promise<void> {
+    const bufKey = `transform:${cacheKey}`;
+    if (this.buffers.has(bufKey)) return;
+    const ctx = this.ensureContext();
+    try {
+      const res = await fetch(streamUrl);
+      if (!res.ok) return;
+      const arr = await res.arrayBuffer();
+      const decoded = await ctx.decodeAudioData(arr.slice(0));
+      this.buffers.set(bufKey, decoded);
+    } catch {
+      // ignore decode error
+    }
+  }
+
+  /** Hot-reload a newly extracted or residual-updated track buffer without interrupting ongoing playback. */
+  public async reloadTrackBuffer(projectId: string, trackId: string): Promise<void> {
+    const ctx = this.ensureContext();
+    try {
+      const res = await fetch(`${getAudioStreamUrl(projectId, trackId)}&_t=${Date.now()}`);
+      if (!res.ok) return;
+      const arr = await res.arrayBuffer();
+      const decoded = await ctx.decodeAudioData(arr.slice(0));
+      this.buffers.set(trackId, decoded);
+      this.ensureTrackChannel(trackId);
+      this.syncMixerState(this.tracks);
+    } catch {
+      // ignore fetch error
+    }
   }
 
   private ensureContext(): AudioContext {
@@ -338,7 +384,7 @@ export class MultitrackEngine {
     if (!this.isPlaying || !this.ctx) {
       return this.playheadSeconds;
     }
-    const elapsed = Math.max(0, this.ctx.currentTime - this.anchorCtxTime);
+    const elapsed = Math.max(0, this.ctx.currentTime - this.anchorCtxTime) * this.globalSpeedRatio;
     let pos = this.anchorSongTime + elapsed;
 
     if (this.loopEnabled && this.loopEndSeconds > this.loopStartSeconds) {
@@ -368,18 +414,19 @@ export class MultitrackEngine {
     }
 
     const windowStart = songNow;
-    let windowEnd = songNow + LOOKAHEAD_SECONDS;
+    const songLookahead = LOOKAHEAD_SECONDS * this.globalSpeedRatio;
+    let windowEnd = songNow + songLookahead;
 
-    // Handle loop boundary cleanly without glitches by splitting the lookahead window
     if (this.loopEnabled && this.loopEndSeconds > this.loopStartSeconds && windowEnd > this.loopEndSeconds) {
-      const tailDuration = Math.max(0, this.loopEndSeconds - windowStart);
+      const tailSongDuration = Math.max(0, this.loopEndSeconds - windowStart);
+      const tailWallDuration = tailSongDuration / this.globalSpeedRatio;
       this.dispatchWindow(windowStart, this.loopEndSeconds, nowCtx, this.loopGeneration);
-      const wrapDuration = LOOKAHEAD_SECONDS - tailDuration;
-      if (wrapDuration > 0.002) {
+      const wrapSongDuration = songLookahead - tailSongDuration;
+      if (wrapSongDuration > 0.002) {
         this.dispatchWindow(
           this.loopStartSeconds,
-          this.loopStartSeconds + wrapDuration,
-          nowCtx + tailDuration,
+          this.loopStartSeconds + wrapSongDuration,
+          nowCtx + tailWallDuration,
           this.loopGeneration + 1,
         );
       }
@@ -405,12 +452,13 @@ export class MultitrackEngine {
       windowStartSec,
       windowEndSec,
       sampleRate: ENGINE_SAMPLE_RATE,
+      globalSpeedRatio: this.globalSpeedRatio,
       alreadyScheduledKeys: this.scheduledKeys,
       loopGeneration: generation,
     });
 
     for (const slice of slices) {
-      const buffer = this.buffers.get(slice.trackId);
+      const buffer = this.buffers.get(slice.bufferKey) ?? this.buffers.get(slice.trackId);
       if (!buffer) continue;
       const channel = this.ensureTrackChannel(slice.trackId);
 
@@ -430,7 +478,6 @@ export class MultitrackEngine {
       const clipGain = this.ctx.createGain();
       const peakGain = slice.clipGain;
 
-      // Smooth micro-fade in & fade out to guarantee zero click/pop transitions
       const fadeIn = Math.min(slice.fadeInSec, wallDuration * 0.45);
       const fadeOut = Math.min(slice.fadeOutSec, wallDuration * 0.45);
       clipGain.gain.setValueAtTime(0.0001, startAt);
@@ -460,6 +507,7 @@ export class MultitrackEngine {
         beats: this.beats,
         windowStartSec,
         windowEndSec,
+        globalSpeedRatio: this.globalSpeedRatio,
         alreadyScheduledKeys: this.scheduledKeys,
         loopGeneration: generation,
       });

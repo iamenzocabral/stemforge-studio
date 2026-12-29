@@ -156,6 +156,21 @@ export async function saveDawSession(
   return res.json();
 }
 
+export async function transformProjectAudio(
+  projectId: string,
+  payload: import('../types/studio').TransformAudioRequest,
+): Promise<import('../types/studio').TransformAudioResponse> {
+  const res = await fetch(`${API_BASE}/projects/${encodeURIComponent(projectId)}/transform`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorDetail(res, `Falha ao processar áudio offline (${res.status}).`));
+  }
+  return res.json();
+}
+
 export async function deleteProjectById(projectId: string): Promise<void> {
   const res = await fetch(`${API_BASE}/projects/${encodeURIComponent(projectId)}`, {
     method: 'DELETE',

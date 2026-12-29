@@ -207,10 +207,45 @@ class TimelineClip(BaseModel):
     gain_db: float = Field(default=0.0, ge=-60.0, le=24.0)
     fade_in_samples: int = Field(default=0, ge=0)
     fade_out_samples: int = Field(default=0, ge=0)
-    time_stretch_ratio: float = Field(default=1.0, gt=0.25, lt=4.0)
-    pitch_semitones: float = Field(default=0.0, ge=-24.0, le=24.0)
+    time_stretch_ratio: float = Field(default=1.0, ge=0.5, le=2.0)
+    pitch_semitones: float = Field(default=0.0, ge=-12.0, le=12.0)
+    reversed: bool = False
+    processed_cache_key: Optional[str] = None
+    processed_stream_url: Optional[str] = None
     muted: bool = False
     color: str = "#e59a3c"
+
+
+class TransformAudioRequest(BaseModel):
+    """Request for offline cached pitch-shift (-12..+12 st), time-stretch (0.5x..2.0x), and/or reverse."""
+
+    scope: str = Field(default="clip", pattern="^(clip|track|remix)$")
+    track_id: Optional[str] = None
+    clip_id: Optional[str] = None
+    pitch_semitones: float = Field(default=0.0, ge=-12.0, le=12.0)
+    speed_ratio: float = Field(default=1.0, ge=0.5, le=2.0)
+    reversed: bool = False
+    offset_samples: int = Field(default=0, ge=0)
+    duration_samples: Optional[int] = Field(default=None, gt=0)
+
+
+class TransformAudioResponse(BaseModel):
+    """Result of an offline cached audio transformation ready for instant HTTP 206 streaming."""
+
+    cache_key: str
+    cached: bool
+    engine_used: str
+    stream_url: str
+    audio_path: str
+    sample_rate: int
+    bit_depth: int
+    channels: int
+    num_samples: int
+    duration_seconds: float
+    pitch_semitones: float
+    speed_ratio: float
+    reversed: bool
+    waveform_peaks: list[float] = Field(default_factory=list)
 
 
 class ExtractionRegion(BaseModel):

@@ -62,6 +62,7 @@ class ProjectRepository:
             "stems_stage2": root / "stems" / "stage2",
             "stems_stage3": root / "stems" / "stage3",
             "backups": root / "backups",
+            "cache_transforms": root / "cache" / "transforms",
             "peaks": root / "peaks",
         }
         for directory in dirs.values():

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import shutil
 import uuid
@@ -30,8 +31,9 @@ from app.audio.analyzer import (
     save_peaks_pyramid,
 )
 from app.audio.diagnostics import inspect_system_health
-from app.audio.processor import validate_audio_invariant
+from app.audio.processor import AudioProcessingError, validate_audio_invariant
 from app.audio.streaming import build_audio_stream_response
+from app.audio.transform import process_cached_audio_transform
 from app.config import (
     ALLOWED_AUDIO_EXTENSIONS,
     MAX_UPLOAD_SIZE_BYTES,
@@ -54,6 +56,8 @@ from app.models.domain import (
     SessionUpdateRequest,
     SystemHealth,
     TrackRole,
+    TransformAudioRequest,
+    TransformAudioResponse,
     UndoExtractionResponse,
     UploadResponse,
     WaveformPeaksPyramid,
@@ -524,6 +528,96 @@ async def save_daw_session(
 
     await repository.save_project(project)
     return project
+
+
+@router.post("/projects/{project_id}/transform", response_model=TransformAudioResponse)
+async def transform_project_audio(
+    project_id: str,
+    payload: TransformAudioRequest,
+    request: Request,
+) -> TransformAudioResponse:
+    """Process studio-quality offline cached pitch (-12..+12 st), speed (0.5x..2.0x), and/or reverse for a clip, track, or entire remix."""
+    settings, repository, _, _ = _get_runtime(request)
+    project = await repository.get_project(project_id)
+    if project is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Projeto '{project_id}' não encontrado.",
+        )
+
+    source_path_str: Optional[str] = project.master_audio_path
+    offset_samples = payload.offset_samples
+    duration_samples = payload.duration_samples
+
+    if payload.scope in {"clip", "track"} and payload.track_id:
+        track = next((t for t in project.tracks if t.id == payload.track_id), None)
+        if track is None or not track.audio_path:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Faixa '{payload.track_id}' não encontrada.",
+            )
+        source_path_str = track.audio_path
+        if payload.scope == "clip" and payload.clip_id and duration_samples is None:
+            clip = next((c for c in track.clips if c.id == payload.clip_id), None)
+            if clip is not None:
+                offset_samples = clip.offset_samples
+                duration_samples = clip.duration_samples
+
+    if not source_path_str:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="O áudio de origem ainda não está pronto para transformação.",
+        )
+
+    dirs = repository.ensure_project_dirs(project_id)
+    try:
+        result = await asyncio.to_thread(
+            process_cached_audio_transform,
+            source_path=Path(source_path_str),
+            cache_dir=dirs["cache_transforms"],
+            pitch_semitones=payload.pitch_semitones,
+            speed_ratio=payload.speed_ratio,
+            reversed_flag=payload.reversed,
+            offset_samples=offset_samples,
+            duration_samples=duration_samples,
+            settings=settings,
+        )
+    except AudioProcessingError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    stream_url = f"/api/v1/projects/{project_id}/transforms/{result.cache_key}/stream"
+    return TransformAudioResponse(
+        cache_key=result.cache_key,
+        cached=result.cached,
+        engine_used=result.engine_used,
+        stream_url=stream_url,
+        audio_path=str(result.audio_path),
+        sample_rate=result.specs.sample_rate,
+        bit_depth=result.specs.bit_depth,
+        channels=result.specs.channels,
+        num_samples=result.specs.num_samples,
+        duration_seconds=result.specs.duration_seconds,
+        pitch_semitones=result.pitch_semitones,
+        speed_ratio=result.speed_ratio,
+        reversed=result.reversed,
+        waveform_peaks=result.waveform_peaks,
+    )
+
+
+@router.get("/projects/{project_id}/transforms/{cache_key}/stream")
+async def stream_transformed_audio(
+    project_id: str,
+    cache_key: str,
+    request: Request,
+    range_header: Optional[str] = Header(default=None, alias="Range"),
+):
+    """Stream an offline cached transformed WAV with HTTP 206 Partial Content support."""
+    _, repository, _, _ = _get_runtime(request)
+    if not re.fullmatch(r"[a-f0-9]{16,64}", cache_key):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Chave de cache inválida.")
+    dirs = repository.ensure_project_dirs(project_id)
+    wav_path = dirs["cache_transforms"] / f"{cache_key}.wav"
+    return build_audio_stream_response(wav_path, range_header=range_header)
 
 
 @router.get("/projects/{project_id}/audio/stream")

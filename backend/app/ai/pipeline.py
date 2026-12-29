@@ -83,10 +83,46 @@ def resolve_prompt_profile(prompt: str) -> PromptSpectralProfile:
     """Map Portuguese/English textual sound descriptions to deterministic spectral extraction profiles."""
     p = prompt.lower().strip()
 
+    if any(k in p for k in ("guitar", "guitarra", "violão", "violao", "riff")):
+        return PromptSpectralProfile(
+            role=TrackRole.GUITAR,
+            default_label="Solo de Guitarra",
+            color="#f97316",
+            low_hz=320.0,
+            high_hz=4400.0,
+            transition_hz=90.0,
+            mid_weight=0.80,
+            side_weight=0.90,
+            gain=0.92,
+        )
+    if any(k in p for k in ("ad-lib", "adlib", "ad lib", "eco vocal", "grito", "backing", "coro", "voz")):
+        return PromptSpectralProfile(
+            role=TrackRole.BACKING_VOCALS,
+            default_label="Ad-Libs Vocais",
+            color="#fbbf24",
+            low_hz=380.0,
+            high_hz=5200.0,
+            transition_hz=85.0,
+            mid_weight=0.55,
+            side_weight=1.0,
+            gain=0.90,
+        )
+    if any(k in p for k in ("percuss", "conga", "bongo", "shaker", "pandeiro", "clap", "palma", "tambor")):
+        return PromptSpectralProfile(
+            role=TrackRole.PERCUSSION,
+            default_label="Percussões",
+            color="#38bdf8",
+            low_hz=1200.0,
+            high_hz=8500.0,
+            transition_hz=140.0,
+            mid_weight=0.80,
+            side_weight=0.95,
+            gain=0.90,
+        )
     if any(k in p for k in ("lead", "melod", "solo", "synth lead", "hook")):
         return PromptSpectralProfile(
             role=TrackRole.LEAD_SYNTH,
-            default_label="Lead Melódico",
+            default_label="Synth Lead",
             color="#f59e0b",
             low_hz=620.0,
             high_hz=3600.0,
@@ -95,11 +131,11 @@ def resolve_prompt_profile(prompt: str) -> PromptSpectralProfile:
             side_weight=0.35,
             gain=0.92,
         )
-    if any(k in p for k in ("pad", "ambient", "atmos", "drone", "warm", "texture")):
+    if any(k in p for k in ("pad", "ambient", "atmos", "drone", "warm", "texture", "colch")):
         return PromptSpectralProfile(
             role=TrackRole.PAD,
             default_label="Synth Pad",
-            color="#818cf8",
+            color="#2dd4bf",
             low_hz=180.0,
             high_hz=620.0,
             transition_hz=60.0,
@@ -123,7 +159,7 @@ def resolve_prompt_profile(prompt: str) -> PromptSpectralProfile:
         return PromptSpectralProfile(
             role=TrackRole.STRINGS,
             default_label="Cordas",
-            color="#c084fc",
+            color="#fb923c",
             low_hz=260.0,
             high_hz=2400.0,
             transition_hz=80.0,
@@ -143,10 +179,10 @@ def resolve_prompt_profile(prompt: str) -> PromptSpectralProfile:
             side_weight=0.65,
             gain=0.90,
         )
-    if any(k in p for k in ("fx", "effect", "efeit", "riser", "sweep", "noise", "whoosh", "impact")):
+    if any(k in p for k in ("fx", "effect", "efeit", "riser", "sweep", "noise", "whoosh", "impact", "downlift")):
         return PromptSpectralProfile(
             role=TrackRole.FX,
-            default_label="Efeitos / FX",
+            default_label="Risers & FX",
             color="#fb7185",
             low_hz=6800.0,
             high_hz=18500.0,
