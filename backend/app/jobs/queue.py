@@ -29,10 +29,15 @@ from app.audio.processor import (
     standardize_to_master_wav,
     validate_audio_invariant,
 )
+from app.audio.renderer import RenderPlanParams, render_project_export
 from app.config import Settings, TARGET_BIT_DEPTH, TARGET_CHANNELS, TARGET_SAMPLE_RATE
 from app.db.repository import ProjectRepository
 from app.jobs.ws_manager import WebSocketManager
 from app.models.domain import (
+    BeatGrid,
+    ExportFormat,
+    ExportMode,
+    ExportResult,
     JobProgressEvent,
     JobStage,
     MixerChannelState,
@@ -75,7 +80,22 @@ class ExtractLayerJob:
     silence_threshold_dbfs: float = -48.0
 
 
-QueuedJob = Union[IngestJob, SeparateJob, ExtractLayerJob]
+@dataclass
+class ExportJob:
+    job_id: str
+    export_id: str
+    project_id: str
+    mode: ExportMode
+    export_format: ExportFormat
+    loop_start_seconds: Optional[float] = None
+    loop_end_seconds: Optional[float] = None
+    global_speed_ratio: float = 1.0
+    tracks_override: Optional[list[Track]] = None
+    master_mixer_override: Optional[MixerChannelState] = None
+    beat_grid_override: Optional[BeatGrid] = None
+
+
+QueuedJob = Union[IngestJob, SeparateJob, ExtractLayerJob, ExportJob]
 
 
 class AudioJobQueue:
@@ -93,6 +113,7 @@ class AudioJobQueue:
         self._queue: asyncio.Queue[Optional[QueuedJob]] = asyncio.Queue()
         self._worker_task: Optional[asyncio.Task[None]] = None
         self._latest_events: dict[str, JobProgressEvent] = {}
+        self._exports: dict[str, ExportResult] = {}
 
     async def start(self) -> None:
         if self._worker_task is None or self._worker_task.done():
@@ -189,6 +210,73 @@ class AudioJobQueue:
         )
         return job_id, extraction_id
 
+    def get_export_result(self, project_id: str, export_id: str) -> Optional[ExportResult]:
+        cached = self._exports.get(export_id)
+        if cached is not None and cached.project_id == project_id:
+            return cached
+        dirs = self.repository.ensure_project_dirs(project_id)
+        meta_file = dirs["exports"] / f"{export_id}.meta.json"
+        if meta_file.exists():
+            res = ExportResult.model_validate_json(meta_file.read_text(encoding="utf-8"))
+            self._exports[export_id] = res
+            return res
+        return None
+
+    async def enqueue_export(
+        self,
+        *,
+        project: Project,
+        mode: ExportMode,
+        export_format: ExportFormat,
+        loop_start_seconds: Optional[float] = None,
+        loop_end_seconds: Optional[float] = None,
+        global_speed_ratio: float = 1.0,
+        tracks_override: Optional[list[Track]] = None,
+        master_mixer_override: Optional[MixerChannelState] = None,
+        beat_grid_override: Optional[BeatGrid] = None,
+    ) -> tuple[str, str]:
+        job_id = f"job_{uuid.uuid4().hex[:12]}"
+        export_id = f"exp_{uuid.uuid4().hex[:10]}"
+        pending = ExportResult(
+            export_id=export_id,
+            project_id=project.id,
+            mode=mode,
+            format=export_format,
+            status="queued",
+            filename="",
+            file_path="",
+            download_url=f"/api/v1/projects/{project.id}/exports/{export_id}/download",
+            media_type="application/octet-stream",
+        )
+        self._exports[export_id] = pending
+        await self._emit(
+            project_id=project.id,
+            job_id=job_id,
+            stage=JobStage.RENDERING,
+            stage_label="Renderização de estúdio na fila",
+            progress=5,
+            status=ProjectStatus.READY,
+            message=f"Preparando renderização ({mode.value} · {export_format.value.upper()}) com limitador -1.0 dBTP.",
+            warnings=project.warnings,
+            export_result=pending,
+        )
+        await self._queue.put(
+            ExportJob(
+                job_id=job_id,
+                export_id=export_id,
+                project_id=project.id,
+                mode=mode,
+                export_format=export_format,
+                loop_start_seconds=loop_start_seconds,
+                loop_end_seconds=loop_end_seconds,
+                global_speed_ratio=global_speed_ratio,
+                tracks_override=tracks_override,
+                master_mixer_override=master_mixer_override,
+                beat_grid_override=beat_grid_override,
+            )
+        )
+        return job_id, export_id
+
     async def emit_project_refresh(self, project: Project, message: str) -> None:
         """Broadcast an immediate project update event (e.g. after undo)."""
         await self._emit(
@@ -215,6 +303,7 @@ class AudioJobQueue:
         message: str,
         warnings: list[SystemWarning],
         project: Optional[Project] = None,
+        export_result: Optional[ExportResult] = None,
     ) -> None:
         event = JobProgressEvent(
             project_id=project_id,
@@ -226,6 +315,7 @@ class AudioJobQueue:
             message=message,
             warnings=warnings,
             project=ProjectSummary.from_project(project) if project is not None else None,
+            export_result=export_result,
         )
         self._latest_events[project_id] = event
         await self.ws_manager.broadcast_event(
@@ -246,6 +336,8 @@ class AudioJobQueue:
                     await self._process_separate_job(job)
                 elif isinstance(job, ExtractLayerJob):
                     await self._process_extract_job(job)
+                elif isinstance(job, ExportJob):
+                    await self._process_export_job(job)
             except Exception:
                 pass
             finally:
@@ -706,6 +798,99 @@ class AudioJobQueue:
             )
         except Exception as exc:
             await self._fail_project(project, job.job_id, warnings, exc)
+
+    async def _process_export_job(self, job: ExportJob) -> None:
+        project = await self.repository.get_project(job.project_id)
+        if project is None:
+            return
+        warnings = list(project.warnings)
+        loop = asyncio.get_running_loop()
+
+        # Apply any unsaved DAW session edits passed in the export request
+        render_project = project.model_copy(deep=True)
+        if job.tracks_override is not None:
+            render_project.tracks = job.tracks_override
+        if job.master_mixer_override is not None:
+            render_project.master_mixer = job.master_mixer_override
+        if job.beat_grid_override is not None:
+            render_project.beat_grid = job.beat_grid_override
+
+        def _thread_progress(pct: int, msg: str) -> None:
+            asyncio.run_coroutine_threadsafe(
+                self._emit(
+                    project_id=project.id,
+                    job_id=job.job_id,
+                    stage=JobStage.RENDERING,
+                    stage_label="Renderizando mixagem de estúdio (-1.0 dBTP)",
+                    progress=min(95, max(10, pct)),
+                    status=ProjectStatus.READY,
+                    message=msg,
+                    warnings=warnings,
+                ),
+                loop,
+            )
+
+        try:
+            dirs = self.repository.ensure_project_dirs(project.id)
+            result = await asyncio.to_thread(
+                render_project_export,
+                project=render_project,
+                project_dirs=dirs,
+                params=RenderPlanParams(
+                    export_id=job.export_id,
+                    mode=job.mode,
+                    export_format=job.export_format,
+                    loop_start_seconds=job.loop_start_seconds,
+                    loop_end_seconds=job.loop_end_seconds,
+                    global_speed_ratio=job.global_speed_ratio,
+                ),
+                settings=self.settings,
+                progress_cb=_thread_progress,
+            )
+
+            self._exports[job.export_id] = result
+            meta_file = dirs["exports"] / f"{job.export_id}.meta.json"
+            meta_file.write_text(result.model_dump_json(indent=2), encoding="utf-8")
+
+            await self._emit(
+                project_id=project.id,
+                job_id=job.job_id,
+                stage=JobStage.COMPLETED,
+                stage_label="Exportação concluída e pronta para download",
+                progress=100,
+                status=ProjectStatus.READY,
+                message=(
+                    f"Arquivo '{result.filename}' renderizado "
+                    f"(True Peak: {result.true_peak_dbtp:.2f} dBTP · {result.duration_seconds:.2f}s)."
+                ),
+                warnings=warnings,
+                export_result=result,
+            )
+        except Exception as exc:
+            err_result = ExportResult(
+                export_id=job.export_id,
+                project_id=project.id,
+                mode=job.mode,
+                format=job.export_format,
+                status="error",
+                filename="",
+                file_path="",
+                download_url="",
+                media_type="application/octet-stream",
+                error_message=str(exc),
+            )
+            self._exports[job.export_id] = err_result
+            await self._emit(
+                project_id=project.id,
+                job_id=job.job_id,
+                stage=JobStage.FAILED,
+                stage_label="Falha na renderização",
+                progress=100,
+                status=ProjectStatus.READY,
+                message=str(exc),
+                warnings=warnings,
+                export_result=err_result,
+            )
 
     async def _fail_project(
         self,

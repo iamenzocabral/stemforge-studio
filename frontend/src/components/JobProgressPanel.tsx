@@ -22,6 +22,7 @@ const STAGE_ORDER: Record<JobStage, number> = {
   stage3_text: 3,
   extracting: 3,
   separating: 2,
+  rendering: 4,
   finalizing: 4,
   completed: 5,
   failed: -1,

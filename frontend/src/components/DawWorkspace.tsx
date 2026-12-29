@@ -21,6 +21,7 @@ import {
 import { DawStore, useDawStore } from '../store/dawStore';
 import type {
   GridDivision,
+  JobProgressEvent,
   Project,
   SongSection,
   TimelineClip,
@@ -28,11 +29,13 @@ import type {
   TrackFolderId,
   WaveformPeaksPyramid,
 } from '../types/studio';
+import { ExportModal } from './ExportModal';
 import { ExtractionModal, type ExtractionModalSubmit } from './ExtractionModal';
 
 interface DawWorkspaceProps {
   projectId: string;
   refreshToken: number;
+  latestJobEvent: JobProgressEvent | null;
   onBack: () => void;
 }
 
@@ -100,7 +103,7 @@ function formatDjFilterLabel(val: number): string {
   return cfg.type === 'lowpass' ? `LPF ${freqStr}Hz` : `HPF ${freqStr}Hz`;
 }
 
-export function DawWorkspace({ projectId, refreshToken, onBack }: DawWorkspaceProps) {
+export function DawWorkspace({ projectId, refreshToken, latestJobEvent, onBack }: DawWorkspaceProps) {
   const storeRef = useRef<DawStore | null>(null);
   if (!storeRef.current) {
     storeRef.current = new DawStore();
@@ -133,8 +136,9 @@ export function DawWorkspace({ projectId, refreshToken, onBack }: DawWorkspacePr
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
-  // Interactive Extraction Modal state
+  // Interactive Extraction & Export Modals
   const [extractModalOpen, setExtractModalOpen] = useState(false);
+  const [exportModalOpen, setExportModalOpen] = useState(false);
   const [extractInitialSourceId, setExtractInitialSourceId] = useState<string | null>(null);
   const [extractBusy, setExtractBusy] = useState(false);
   const [extractFeedback, setExtractFeedback] = useState<string | null>(null);
@@ -1061,7 +1065,7 @@ export function DawWorkspace({ projectId, refreshToken, onBack }: DawWorkspacePr
             <button
               id="daw-open-extract-btn"
               type="button"
-              className="btn-primary btn-primary--sm"
+              className="btn-ghost-sm"
               onClick={() => {
                 setExtractInitialSourceId(null);
                 setExtractFeedback(null);
@@ -1069,6 +1073,15 @@ export function DawWorkspace({ projectId, refreshToken, onBack }: DawWorkspacePr
               }}
             >
               + Extrair Camada
+            </button>
+
+            <button
+              id="daw-open-export-btn"
+              type="button"
+              className="btn-primary btn-primary--sm"
+              onClick={() => setExportModalOpen(true)}
+            >
+              ↓ Exportar
             </button>
           </div>
         </div>
@@ -2170,6 +2183,23 @@ export function DawWorkspace({ projectId, refreshToken, onBack }: DawWorkspacePr
         onSubmit={(payload) => void handleSubmitExtraction(payload)}
         onUndo={(extId) => void handleUndoExtraction(extId)}
       />
+
+      {/* ==================== STUDIO EXPORT MODAL ==================== */}
+      {daw.projectId && (
+        <ExportModal
+          open={exportModalOpen}
+          projectId={daw.projectId}
+          projectName={daw.projectName}
+          tracks={daw.present.tracks}
+          masterMixer={daw.present.masterMixer}
+          beatGrid={daw.present.beatGrid}
+          loopStartSeconds={daw.loopStartSeconds}
+          loopEndSeconds={daw.loopEndSeconds}
+          globalSpeedRatio={daw.globalSpeedRatio}
+          latestJobEvent={latestJobEvent}
+          onClose={() => setExportModalOpen(false)}
+        />
+      )}
     </div>
   );
 }

@@ -23,6 +23,7 @@ from fastapi import (
     WebSocketDisconnect,
     status,
 )
+from fastapi.responses import FileResponse
 
 from app.audio.analyzer import (
     compute_multires_peaks,
@@ -46,6 +47,9 @@ from app.jobs.ws_manager import WebSocketManager
 from app.models.domain import (
     AsyncJobResponse,
     BeatGridUpdateRequest,
+    ExportRequest,
+    ExportResult,
+    ExportStartResponse,
     ExtractLayerRequest,
     Project,
     ProjectStatus,
@@ -618,6 +622,92 @@ async def stream_transformed_audio(
     dirs = repository.ensure_project_dirs(project_id)
     wav_path = dirs["cache_transforms"] / f"{cache_key}.wav"
     return build_audio_stream_response(wav_path, range_header=range_header)
+
+
+@router.post(
+    "/projects/{project_id}/export",
+    response_model=ExportStartResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def start_project_export(
+    project_id: str,
+    payload: ExportRequest,
+    request: Request,
+) -> ExportStartResponse:
+    """Enqueue studio-quality float64 timeline rendering (full mix, loop region, or active stems ZIP)."""
+    _, repository, job_queue, _ = _get_runtime(request)
+    project = await repository.get_project(project_id)
+    if project is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Projeto '{project_id}' não encontrado.",
+        )
+    if project.num_samples <= 0 or not project.tracks:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="O projeto ainda não possui faixas prontas para renderização.",
+        )
+
+    job_id, export_id = await job_queue.enqueue_export(
+        project=project,
+        mode=payload.mode,
+        export_format=payload.format,
+        loop_start_seconds=payload.loop_start_seconds,
+        loop_end_seconds=payload.loop_end_seconds,
+        global_speed_ratio=payload.global_speed_ratio,
+        tracks_override=payload.tracks,
+        master_mixer_override=payload.master_mixer,
+        beat_grid_override=payload.beat_grid,
+    )
+    return ExportStartResponse(
+        export_id=export_id,
+        job_id=job_id,
+        project_id=project.id,
+        status="queued",
+        message=f"Renderização iniciada ({payload.mode.value} · {payload.format.value.upper()}).",
+    )
+
+
+@router.get("/projects/{project_id}/exports/{export_id}", response_model=ExportResult)
+async def get_project_export_status(
+    project_id: str,
+    export_id: str,
+    request: Request,
+) -> ExportResult:
+    _, _, job_queue, _ = _get_runtime(request)
+    result = job_queue.get_export_result(project_id, export_id)
+    if result is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Exportação '{export_id}' não encontrada.",
+        )
+    return result
+
+
+@router.get("/projects/{project_id}/exports/{export_id}/download")
+async def download_project_export(
+    project_id: str,
+    export_id: str,
+    request: Request,
+):
+    _, _, job_queue, _ = _get_runtime(request)
+    result = job_queue.get_export_result(project_id, export_id)
+    if result is None or result.status != "completed" or not result.file_path:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="O arquivo exportado ainda não está pronto ou não foi encontrado.",
+        )
+    path = Path(result.file_path)
+    if not path.exists():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Arquivo exportado não encontrado em disco.",
+        )
+    return FileResponse(
+        path=str(path),
+        media_type=result.media_type,
+        filename=result.filename,
+    )
 
 
 @router.get("/projects/{project_id}/audio/stream")

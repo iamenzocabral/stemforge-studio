@@ -38,9 +38,22 @@ class JobStage(str, Enum):
     STAGE3_TEXT = "stage3_text"
     EXTRACTING = "extracting"
     SEPARATING = "separating"
+    RENDERING = "rendering"
     FINALIZING = "finalizing"
     COMPLETED = "completed"
     FAILED = "failed"
+
+
+class ExportMode(str, Enum):
+    FULL_MIX = "full_mix"
+    LOOP_REGION = "loop_region"
+    STEMS_ZIP = "stems_zip"
+
+
+class ExportFormat(str, Enum):
+    WAV24 = "wav24"
+    FLAC = "flac"
+    MP3_320 = "mp3_320"
 
 
 class TrackRole(str, Enum):
@@ -471,6 +484,53 @@ class UndoExtractionResponse(BaseModel):
     message: str
 
 
+class ExportRequest(BaseModel):
+    """Parameters for rendering the final remix, loop region, or active stems ZIP."""
+
+    mode: ExportMode = ExportMode.FULL_MIX
+    format: ExportFormat = ExportFormat.WAV24
+    loop_start_seconds: Optional[float] = Field(default=None, ge=0.0)
+    loop_end_seconds: Optional[float] = Field(default=None, gt=0.0)
+    global_speed_ratio: float = Field(default=1.0, ge=0.5, le=2.0)
+    tracks: Optional[list[Track]] = None
+    master_mixer: Optional[MixerChannelState] = None
+    beat_grid: Optional[BeatGrid] = None
+
+
+class ExportResult(BaseModel):
+    """Completed export artifact metadata and technical verification metrics."""
+
+    export_id: str
+    project_id: str
+    mode: ExportMode
+    format: ExportFormat
+    status: str = "completed"
+    filename: str
+    file_path: str
+    download_url: str
+    media_type: str
+    file_size_bytes: int = 0
+    sample_rate: int = TARGET_SAMPLE_RATE
+    bit_depth: int = TARGET_BIT_DEPTH
+    channels: int = TARGET_CHANNELS
+    num_samples: int = 0
+    duration_seconds: float = 0.0
+    sample_peak_dbfs: float = -120.0
+    true_peak_dbtp: float = -120.0
+    rms_dbfs: float = -120.0
+    exported_tracks: list[str] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=utc_now)
+    error_message: Optional[str] = None
+
+
+class ExportStartResponse(BaseModel):
+    export_id: str
+    job_id: str
+    project_id: str
+    status: str = "queued"
+    message: str
+
+
 class JobProgressEvent(BaseModel):
     """Real-time event pushed over WebSocket channels."""
 
@@ -484,8 +544,10 @@ class JobProgressEvent(BaseModel):
     message: str
     warnings: list[SystemWarning] = Field(default_factory=list)
     project: Optional[ProjectSummary] = None
+    export_result: Optional[ExportResult] = None
     timestamp: datetime = Field(default_factory=utc_now)
 
 
 SessionUpdateRequest.model_rebuild()
+
 

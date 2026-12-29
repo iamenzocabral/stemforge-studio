@@ -2435,3 +2435,72 @@ input {
     grid-template-columns: 175px 1fr;
   }
 }
+
+/* Studio Export Modal */
+.export-mode-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.export-mode-card {
+  width: 100%;
+  text-align: left;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-recessed);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.export-mode-card strong {
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.export-mode-card span {
+  font-size: 0.75rem;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.export-mode-card:hover:not(:disabled) {
+  border-color: rgba(255, 255, 255, 0.24);
+}
+
+.export-mode-card--active {
+  background: var(--accent-amber-soft);
+  border-color: var(--accent-amber);
+}
+
+.export-mode-card--active strong {
+  color: var(--accent-amber);
+}
+
+.export-mode-card:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.export-progress-box {
+  padding: 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-recessed);
+  border: 1px solid var(--border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.export-result-summary {
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}

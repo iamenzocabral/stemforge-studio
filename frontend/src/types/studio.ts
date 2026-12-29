@@ -14,9 +14,13 @@ export type JobStage =
   | 'stage3_text'
   | 'extracting'
   | 'separating'
+  | 'rendering'
   | 'finalizing'
   | 'completed'
   | 'failed';
+
+export type ExportMode = 'full_mix' | 'loop_region' | 'stems_zip';
+export type ExportFormat = 'wav24' | 'flac' | 'mp3_320';
 
 export type TrackRole =
   | 'master'
@@ -349,6 +353,49 @@ export interface UndoExtractionResponse {
   message: string;
 }
 
+export interface ExportRequest {
+  mode: ExportMode;
+  format: ExportFormat;
+  loop_start_seconds?: number;
+  loop_end_seconds?: number;
+  global_speed_ratio?: number;
+  tracks?: Track[];
+  master_mixer?: MixerChannelState;
+  beat_grid?: BeatGrid;
+}
+
+export interface ExportResult {
+  export_id: string;
+  project_id: string;
+  mode: ExportMode;
+  format: ExportFormat;
+  status: string;
+  filename: string;
+  file_path: string;
+  download_url: string;
+  media_type: string;
+  file_size_bytes: number;
+  sample_rate: number;
+  bit_depth: number;
+  channels: number;
+  num_samples: number;
+  duration_seconds: number;
+  sample_peak_dbfs: number;
+  true_peak_dbtp: number;
+  rms_dbfs: number;
+  exported_tracks: string[];
+  created_at: string;
+  error_message?: string | null;
+}
+
+export interface ExportStartResponse {
+  export_id: string;
+  job_id: string;
+  project_id: string;
+  status: string;
+  message: string;
+}
+
 export interface JobProgressEvent {
   type: 'job_progress';
   project_id: string;
@@ -360,6 +407,7 @@ export interface JobProgressEvent {
   message: string;
   warnings: SystemWarning[];
   project?: ProjectSummary | null;
+  export_result?: ExportResult | null;
   timestamp: string;
 }
 

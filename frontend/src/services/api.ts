@@ -171,6 +171,34 @@ export async function transformProjectAudio(
   return res.json();
 }
 
+export async function startProjectExport(
+  projectId: string,
+  payload: import('../types/studio').ExportRequest,
+): Promise<import('../types/studio').ExportStartResponse> {
+  const res = await fetch(`${API_BASE}/projects/${encodeURIComponent(projectId)}/export`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorDetail(res, `Falha ao iniciar exportação (${res.status}).`));
+  }
+  return res.json();
+}
+
+export async function fetchExportStatus(
+  projectId: string,
+  exportId: string,
+): Promise<import('../types/studio').ExportResult> {
+  const res = await fetch(
+    `${API_BASE}/projects/${encodeURIComponent(projectId)}/exports/${encodeURIComponent(exportId)}`,
+  );
+  if (!res.ok) {
+    throw new Error(await parseErrorDetail(res, `Falha ao consultar exportação (${res.status}).`));
+  }
+  return res.json();
+}
+
 export async function deleteProjectById(projectId: string): Promise<void> {
   const res = await fetch(`${API_BASE}/projects/${encodeURIComponent(projectId)}`, {
     method: 'DELETE',
